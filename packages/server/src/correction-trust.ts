@@ -32,6 +32,20 @@ export function contentDigest(value: unknown): string {
   return createHash("sha256").update(canonical(value)).digest("hex")
 }
 
+export function privateDirectory(directory: string): boolean {
+  const uid = process.geteuid?.()
+  if (uid === undefined || realpathSync(directory) !== directory) return false
+  const root = lstatSync(directory)
+  if (!root.isDirectory() || root.uid !== uid || (root.mode & 0o077) !== 0) return false
+  for (let parent = dirname(directory); ; parent = dirname(parent)) {
+    const stat = lstatSync(parent)
+    // A sticky directory protects the next component from replacement by other users.
+    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== uid) ||
+        ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0)) return false
+    if (parent === dirname(parent)) return true
+  }
+}
+
 export function protectedFile(path: string, excluded: readonly string[]): Buffer {
   if (!isAbsolute(path) || realpathSync(path) !== path || !process.geteuid || process.geteuid() === 0 ||
       excluded.some(root => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep))) {

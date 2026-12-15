@@ -112,6 +112,11 @@ test("independent locks refuse concurrent work on one feature and release on fai
   })).rejects.toThrow("interrupted")
   expect(await second("f", work)).toBe(2)
   expect(await probe()).toBe("entered")
+  const interrupted = await realProcessRunner.exec([process.execPath, join(import.meta.dir, "test/correction/lock.ts"), "--exit-inside"], {
+    cwd: dir, exactEnv: true, timeoutMs: 2000,
+  })
+  expect(interrupted.code).toBe(37)
+  expect(await first("f", work)).toBe(3)
 })
 
 function fixture() {

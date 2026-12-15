@@ -1,5 +1,6 @@
-import { lstatSync, realpathSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { lstatSync } from "node:fs"
+import { join } from "node:path"
+import { privateDirectory } from "./correction-trust.ts"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import { gitPush } from "./actions/git-push.ts"
 import { githubPrCreate } from "./actions/github-pr-create.ts"
@@ -21,17 +22,8 @@ export interface PublicationTarget {
 const refused = { ok: false, error: "Cannot confirm publication." } as const
 
 function privateMirror(directory: string): boolean {
+  if (!privateDirectory(directory)) return false
   const uid = process.geteuid?.()
-  if (uid === undefined || realpathSync(directory) !== directory) return false
-  const root = lstatSync(directory)
-  if (!root.isDirectory() || root.uid !== uid || (root.mode & 0o077) !== 0) return false
-  for (let parent = dirname(directory); ; parent = dirname(parent)) {
-    const stat = lstatSync(parent)
-    // A sticky directory protects the next component from replacement by other users.
-    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== uid) ||
-        ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0)) return false
-    if (parent === dirname(parent)) break
-  }
   const config = lstatSync(join(directory, "config"))
   return config.isFile() && config.uid === uid && config.nlink === 1 && (config.mode & 0o022) === 0 &&
     config.size <= 4096 && !lstatSync(join(directory, "commondir"), { throwIfNoEntry: false })

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite"
-import { lstatSync, realpathSync } from "node:fs"
+import { lstatSync } from "node:fs"
 import { join } from "node:path"
-import { contentDigest } from "./correction-trust.ts"
+import { contentDigest, privateDirectory } from "./correction-trust.ts"
 import type { CorrectionEnvironment } from "./correction.ts"
 
 // Use a separate lock file. Never hold the workflow database open for writes across an await.
@@ -19,12 +19,11 @@ export function correctionLock(directory: string): CorrectionEnvironment["exclus
 }
 
 async function withLock<T>(directory: string, feature: string, work: () => Promise<T>): Promise<T> {
-    const root = lstatSync(directory)
-    if (!root.isDirectory() || root.uid !== process.geteuid?.() || (root.mode & 0o077) !== 0 ||
-        realpathSync(directory) !== directory) throw new Error("Invalid lock directory")
+    if (!privateDirectory(directory)) throw new Error("Invalid lock directory")
     const path = join(directory, `${contentDigest(feature)}.lock`)
     const existing = lstatSync(path, { throwIfNoEntry: false })
-    if (existing && (!existing.isFile() || existing.nlink !== 1 || existing.uid !== root.uid)) throw new Error("Invalid lock file")
+    if (existing && (!existing.isFile() || existing.nlink !== 1 || existing.uid !== process.geteuid?.() ||
+        (existing.mode & 0o022) !== 0)) throw new Error("Invalid lock file")
     const lock = new Database(path, { create: true })
     try {
       lock.run("PRAGMA busy_timeout = 0")
