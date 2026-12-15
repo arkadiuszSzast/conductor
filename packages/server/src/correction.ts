@@ -106,6 +106,14 @@ interface Payload {
 const nonempty = (v: unknown) => typeof v === "string" && v.trim().length > 0
 const fields = (v: object, names: string) => Object.keys(v).sort().join(" ") === names
 
+function validScenario(s: Scenario) {
+  return s && fields(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(nonempty)
+}
+
+export function scenarioDigest({ scenarios, reserved }: DeliveryProof) {
+  return contentDigest({ scenarios, reserved })
+}
+
 function valid(input: Payload, project: string, feature: string) {
   const { revision, head, decision: d } = input
   return fields(input, "decision head revision") && Number.isSafeInteger(revision) && revision >= 0 &&
@@ -114,7 +122,7 @@ function valid(input: Payload, project: string, feature: string) {
     d.feature === feature && d.project === project && nonempty(d.queue) && nonempty(d.reference) &&
     Number.isSafeInteger(d.revision) && d.revision > 0 && typeof d.contract === "string" && /^[a-f0-9]{64}$/.test(d.contract) &&
     Array.isArray(d.scenarios) && d.scenarios.length > 0 && new Set(d.scenarios.map(canonical)).size === d.scenarios.length &&
-    d.scenarios.every(s => s && fields(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(nonempty))
+    d.scenarios.every(validScenario)
 }
 
 export async function correct(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>): Promise<Refusal | ReturnType<Store["acceptCorrection"]>["status"]> {
@@ -151,8 +159,10 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
       const d = payload.decision
       if (proof.queue !== d.queue || proof.contract !== d.contract) return "decision_unverified"
       const known = new Set(proof.scenarios.map(canonical))
-      if (known.size !== proof.scenarios.length || d.scenarios.some(s => !known.has(canonical(s)))) return "scope_revision_required"
+      if (!proof.scenarios.every(validScenario) || known.size !== proof.scenarios.length ||
+          d.scenarios.some(s => !known.has(canonical(s)))) return "scope_revision_required"
       const reserved = new Set(proof.reserved.map(canonical))
+      if (reserved.size !== proof.reserved.length || [...reserved].some(id => !known.has(id))) return "scope_revision_required"
       const count = d.scenarios.filter(s => reserved.has(canonical(s))).length
       if (count && count !== d.scenarios.length) return "scope_revision_required"
       const decision = await env.providers.resolve(policy, d, count > 0)
@@ -163,7 +173,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
           !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
       if (authorize()?.caller !== auth.caller) return "unauthorized"
       return store.acceptCorrection(snapshot.workflow, { ...identity, decision, head: payload.head, revision: payload.revision,
-        scenarioDigest: contentDigest(proof.scenarios),
+        scenarioDigest: scenarioDigest(proof),
         roots: policy.restart, publication: policy.boundaries, policyDigest: digest, workflowDigest: policy.workflowDigest }).status
     })
   } catch { return "unsafe_state" }

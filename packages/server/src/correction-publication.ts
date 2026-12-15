@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
 import type { ActionRunContext, PipelineEvent } from "@conductor/core"
 import type { ActionHostExecuteResult } from "./action-host.ts"
-import type { CorrectionEnvironment, PublicationRequest } from "./correction.ts"
-import { canonical, contentDigest } from "./correction-trust.ts"
+import { scenarioDigest, type CorrectionEnvironment, type PublicationRequest } from "./correction.ts"
+import { canonical } from "./correction-trust.ts"
 import type { Store } from "./store.ts"
 import { actionBindingsForReconciler, type ResolvedActionBinding } from "./workflow-reservation.ts"
 
@@ -30,7 +30,7 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     if (!proof || !target || !state.branch || proof.clean !== true || proof.isolated !== true || proof.stopped !== true ||
         !["present", "absent"].includes(proof.remote) || target.archiveMatches !== true || target.reviewedHead !== proof.head ||
         proof.contract !== decision.request.contract || proof.queue !== decision.request.queue ||
-        contentDigest(proof.scenarios) !== receipt.scenarioDigest) return null
+        scenarioDigest(proof) !== receipt.scenarioDigest) return null
     const observed = canonical(proof)
     if (boundary.operation === "push") {
       if (inputs.branch !== state.branch || (inputs.remote ?? "origin") !== "origin") return null

@@ -84,7 +84,7 @@ import { NoLiveRunnerError } from "./runner-transport.ts"
 import type { WorkflowResolver, WorkflowSnapshot } from "./workflow-registry.ts"
 import { RunnerOperationError, type Clock, type Logger, type ProcessRunner, type ProviderTurnError, type SessionClient } from "./ports.ts"
 import type { ActionExecutor } from "./action-host.ts"
-import { contentDigest } from "./correction-trust.ts"
+import { scenarioDigest } from "./correction.ts"
 import { publishCorrected } from "./correction-publication.ts"
 import { actionBindingsForReconciler } from "./workflow-reservation.ts"
 import type { ResolvedActionBinding } from "./workflow-reservation.ts"
@@ -516,7 +516,7 @@ export class Engine {
       if (!loaded) return stop()
       const proof = await corrections.inspect(current.state)
       if (proof?.isolated !== true || proof.queue !== decision.request.queue || proof.contract !== decision.request.contract ||
-          contentDigest(proof.scenarios) !== receipt.scenarioDigest) return stop()
+          scenarioDigest(proof) !== receipt.scenarioDigest) return stop()
       const verified = await corrections.providers.resolve(loaded.policy, decision.request, decision.value !== null)
       const latest = corrections.workflow(current.project)
       if (!verified || verified.owner !== decision.owner || verified.value !== decision.value || latest.state !== "valid" ||

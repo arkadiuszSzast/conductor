@@ -351,6 +351,11 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     local.remote = "unknown"
     expect(await submit("a")).toBe("unsafe_state")
     local.remote = "absent"
+    for (const reserved of [input.scenarios, [...scenarios, ...scenarios]]) {
+      local.reserved = reserved
+      expect(await submit("a")).toBe("scope_revision_required")
+    }
+    local.reserved = scenarios
     expect(await submit("a", { ...request, scenarios: input.scenarios })).toBe("scope_revision_required")
     expect(await submit("a", { ...request, reference: "revoked" })).toBe("decision_unverified")
     let reads = 0
@@ -396,6 +401,9 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
       { publication: { featureId: "f", revision: revision - 1 } }).claimed).toBe(false)
     expect(store.getRunById(runId)?.status).toBe("running")
     local.publication = { reviewedHead: local.head, archiveMatches: true, remoteHead: null, base: "main", pr: null }
+    local.reserved = []
+    expect(await send()).toBeNull()
+    local.reserved = scenarios
     local.head = "b".repeat(40)
     expect(await send()).toBeNull()
     local.head = input.candidate
