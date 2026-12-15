@@ -151,8 +151,8 @@ function fixture() {
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
 
-for (const transport of ["native", "acp"] as const) for (const revoke of [true, false]) {
-test(`${transport} checks the decision before the ${revoke ? "initial prompt" : "answer"} and excludes old advice`, async () => {
+for (const transport of ["native", "acp"] as const) for (const interruption of ["pause", "revocation", "answer"]) {
+test(`${transport} checks the decision and excludes old advice during ${interruption}`, async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
   const caller = key("correct", "correct")
   install(signer.entry, caller.entry)
@@ -188,7 +188,8 @@ test(`${transport} checks the decision before the ${revoke ? "initial prompt" : 
       createSession: async input => {
         created.push(JSON.stringify(input))
         db.run("UPDATE run SET recover_notes='Obsolete advice' WHERE id=?", [input.runId!])
-        if (revoke) install(caller.entry)
+        if (interruption === "revocation") install(caller.entry)
+        if (interruption === "pause") await engine.pause("f")
         return { id: "new" }
       },
       prompt: async input => { prompts.push(input.text) }, status: async () => "idle", abort: async () => {},
@@ -205,9 +206,13 @@ test(`${transport} checks the decision before the ${revoke ? "initial prompt" : 
     expect(created).toHaveLength(1)
     expect(created[0]).not.toContain("old-parent")
     expect(created[0]).not.toContain("Obsolete advice")
-    if (revoke) {
+    if (interruption !== "answer") {
       expect(prompts).toEqual([])
       expect(store.listRuns("f")[0]?.status).toBe("uncertain")
+      expect(store.getActiveRun("f")).toBeNull()
+      await engine.reconcile()
+      expect(created).toHaveLength(1)
+      expect(prompts).toEqual([])
       return
     }
     const runId = store.getActiveRun("f")!.id
