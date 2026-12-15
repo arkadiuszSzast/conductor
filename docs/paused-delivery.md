@@ -22,6 +22,8 @@ The process test starts a client and two services under one account. Each servic
 
 `correctionLock` uses a separate SQLite file for each feature. The API and engine must share one lock instance and a private directory outside the checkout. Other processes must use the same directory. The store prevents other steps from starting while a publication run is active.
 
+One instance queues requests for the same feature. If another process holds the lock, publication stops immediately. The engine escalates the delivery. It does not retry the publication.
+
 `acpTermination` accepts only an ACP attempt with evidence that the executor stopped the process group. It rejects a bound session, a possible prompt delivery or a pending answer. The store repeats these tests before it records cleanup. A missing record or an OpenCode interrupt gives no proof.
 
 The offline test starts an ACP test process and a child process. The test process does not answer the session request. The test passes the executor's cleanup result to the store. Only then can the signed cleanup request succeed. This test does not establish process isolation on the deployment host.
