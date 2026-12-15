@@ -11,6 +11,9 @@ export const gitPush: ActionHandler = async (ctx, deps) => {
   }
   const rev = await deps.process.exec(["git", "rev-parse", "--verify", `${ref}^{commit}`], { cwd: ctx.workdir })
   const sha = rev.stdout.trim()
+  if (ctx.verifiedHead !== undefined && sha !== ctx.verifiedHead) {
+    return { status: "failed", error: "The branch changed after verification." }
+  }
   if (rev.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) {
     return { status: "failed", error: `git rev-parse ${ref} exited ${rev.code}: ${rev.output.slice(-2000)}` }
   }

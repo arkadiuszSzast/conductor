@@ -169,6 +169,13 @@ describe("git/worktree-remove", () => {
 })
 
 describe("git/push", () => {
+  it("refuses to push a branch that changed after verification", async () => {
+    const process_ = new FakeProcess()
+    process_.handlers = [() => ok(), () => ok("b".repeat(40))]
+    const result = await gitPush(ctx({ branch: "feat/x" }, { verifiedHead: "a".repeat(40) }), deps(process_))
+    expect(result.status).toBe("failed")
+    expect(process_.argv().some(argv => argv.includes("push"))).toBe(false)
+  })
   const sha = "a".repeat(40)
 
   it("pins the requested branch despite a different checkout and movement during push", async () => {
@@ -348,6 +355,16 @@ describe("github/await-checks", () => {
 })
 
 describe("github/pr-merge", () => {
+  it("pins the reviewed commit and refuses an unrelated prior merge", async () => {
+    const verifiedHead = "a".repeat(40)
+    for (const headRefOid of [verifiedHead, "b".repeat(40)]) {
+      const process_ = new FakeProcess()
+      process_.handlers = [() => fail(1, "already merged"), () => ok(JSON.stringify({ state: "MERGED", headRefOid, mergeCommit: { oid: "abc" } }))]
+      const result = await githubPrMerge(ctx({ pr: 9, resolve_threads: false, delete_branch: false }, { verifiedHead }), deps(process_))
+      expect(process_.argv()[0]).toEqual(["gh", "pr", "merge", "9", "--squash", "--match-head-commit", verifiedHead])
+      expect(result.status).toBe(headRefOid === verifiedHead ? "succeeded" : "failed")
+    }
+  })
   it("merges with the requested method, resolves the sha, then deletes the branch best-effort", async () => {
     const process_ = new FakeProcess()
     process_.handlers = [

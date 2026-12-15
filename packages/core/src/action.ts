@@ -536,6 +536,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *  manifest declared (the daemon enforces them; the action never touches the
  *  interpreter or SQLite store). */
 export interface ActionRunContext {
+  /** Only the daemon can supply this value. It is not a workflow input. */
+  readonly verifiedHead?: string
   readonly featureId: string
   readonly jobId: string
   readonly stepId: string
