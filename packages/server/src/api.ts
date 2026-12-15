@@ -1420,6 +1420,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       // an ACTIVE status, and a later resume would restart the DAG.
       case "pause":
       case "abandon": {
+        if (action === "pause" && feature.clarified && feature.status === "escalated") return error(requestId, "conflict", "The corrected delivery escalated.")
         if (feature.status === "done" || feature.status === "abandoned") {
           return error(requestId, "conflict", `feature is already ${feature.status}`)
         }
@@ -1428,6 +1429,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(200, featurePayload(featureId), requestId)
       }
       case "resume":
+        if (feature.clarified && feature.status !== "paused") return error(requestId, "conflict", "Only a paused corrected delivery can resume.")
         if (store.hasBlockingRunnerFence(featureId)) return error(requestId, "conflict", "Uncertain execution requires recover with acknowledgeUncertain and cleanup evidence; resume cannot clear a fence.")
         await engine.resume(featureId)
         return json(200, featurePayload(featureId), requestId)

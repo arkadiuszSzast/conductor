@@ -236,6 +236,7 @@ export interface TriggerEvent {
 }
 
 export interface FeatureState {
+  readonly clarified?: true
   readonly id: string
   readonly title: string
   readonly slug: string
@@ -373,6 +374,7 @@ export interface Feedback {
  * absent field means "leave it alone", which no empty value can express.
  */
 export interface Patch {
+  readonly clarified?: true
   readonly status?: FeatureStatus
   readonly jobs?: Readonly<Record<string, JobPatch>>
 }

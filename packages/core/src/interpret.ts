@@ -44,6 +44,9 @@ export function interpret(
   state: FeatureState,
   event: PipelineEvent,
 ): Transition {
+  if (state.clarified && state.status === "escalated" && event.kind !== "human.abandoned") {
+    return noopTransition("corrected delivery escalated")
+  }
   switch (event.kind) {
     case "feature.start":     return onStart(workflow)
     case "step.completed":    return onCompleted(workflow, state, event.jobId, event.stepId, event.outcome ?? DEFAULT_OUTCOME, event.outputs)
@@ -181,7 +184,7 @@ export function planCorrection(
   state: FeatureState,
   roots: readonly string[],
 ): Transition | null {
-  if (state.status !== "paused" || state.pr !== null || state.workflow !== workflow.name ||
+  if (state.clarified || state.status !== "paused" || state.pr !== null || state.workflow !== workflow.name ||
       !roots.length || new Set(roots).size !== roots.length) return null
   const affected = computeRerunClosure(roots, workflow)
   const jobs: Record<string, JobPatch> = {}
@@ -216,7 +219,7 @@ export function planCorrection(
     jobs[id] = { status: start ? "running" : "pending", currentStep: start ? first.id : null, outputs: {}, steps }
   }
   if (decisions.length !== roots.length) return null
-  return buildTransition(decisions, { status: decisions.some(d => d.kind === "wait_human") ? "waiting_human" : "running", jobs })
+  return buildTransition(decisions, { clarified: true, status: decisions.some(d => d.kind === "wait_human") ? "waiting_human" : "running", jobs })
 }
 
 function onRerun(
@@ -405,7 +408,18 @@ function rerunJobs(
     }
   }
 
-  return { decisions, patch: { status: "running", jobs: jobPatches }, feedback }
+  if (state.clarified) {
+    for (const [id, patch] of Object.entries(jobPatches)) {
+      const previous = state.jobs[id]
+      const steps: Record<string, StepPatch> = {}
+      for (const key of Object.keys(previous?.steps ?? {})) steps[key] = { status: "pending", outputs: {} }
+      for (const [key, step] of Object.entries(patch.steps ?? {})) steps[key] = { ...step, outputs: {} }
+      jobPatches[id] = { ...patch, steps, attempts: previous?.attempts ?? {},
+        reruns: { ...previous?.reruns, ...patch.reruns } }
+    }
+  }
+  const waiting = state.clarified && decisions.some(d => d.kind === "wait_human")
+  return { decisions, patch: { status: waiting ? "waiting_human" : "running", jobs: jobPatches }, feedback }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +766,10 @@ function onJobFailed(
 }
 
 function onResumed(workflow: WorkflowDef, state: FeatureState): Transition {
+  if (state.clarified && (Object.values(state.jobs).some(job => job.status === "failed") ||
+      !Object.values(state.jobs).some(job => job.status === "running" && job.currentStep !== null))) {
+    return noopTransition("no corrected work can resume")
+  }
   if (state.status !== "paused" && state.status !== "escalated") {
     return noopTransition("feature is not paused or escalated")
   }

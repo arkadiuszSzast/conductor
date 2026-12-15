@@ -59,6 +59,7 @@ const EMPTY_JOB: JobRuntime = { status: "pending", currentStep: null, attempts: 
 const EMPTY_STEP: StepRuntime = { status: "pending", outputs: {} }
 
 export function applyPatch(state: FeatureState, patch: Patch): FeatureState {
+  if (patch.clarified) state = { ...state, clarified: true }
   const status: FeatureStatus = patch.status ?? state.status
   if (!patch.jobs) return status === state.status ? state : { ...state, status }
 

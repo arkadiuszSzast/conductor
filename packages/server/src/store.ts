@@ -1089,6 +1089,7 @@ export class Store implements RunnerSafetyStore {
     const result = this.db.transaction((): "recovered" | "duplicate" | "stale_version" | "not_escalated" | "not_found" | "uncertainty_prerequisites" => {
       const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(featureId) as FeatureRow | null
       if (!row || targets.length === 0) return "not_found"
+      if (this.clarification(featureId)) return "uncertainty_prerequisites"
       if (options.idempotencyKey !== undefined && this.hasRecoverKey(featureId, options.idempotencyKey)) return "duplicate"
       if (row.status !== "escalated") return "not_escalated"
       if (options.expectedVersion !== undefined && options.expectedVersion !== row.time_updated) return "stale_version"

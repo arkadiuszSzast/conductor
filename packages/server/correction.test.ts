@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { migrations, runMigrations } from "./src/migrations.ts"
-import { planCorrection } from "@conductor/core"
+import { interpret, planCorrection, type PipelineEvent } from "@conductor/core"
+import { rerunJobs } from "../core/testing.ts"
 import { backoff, commandStep, featureState, humanStep, job, jobRuntime, workflow } from "../core/testing.ts"
 import { applyPatch } from "./src/state.ts"
 import { Store, type VerifiedCorrection } from "./src/store.ts"
@@ -52,6 +53,33 @@ test("correction keeps preparation and budgets but removes downstream decisions"
     steps: { edit: { status: "running", outputs: {} } } }))
   expect(next.jobs.approval).toEqual(jobRuntime({ reruns: { approve: 1 },
     steps: { approve: { status: "pending", outputs: {} } } }))
+})
+
+test("one remaining fix repeats the human gate and exhaustion cannot restart work", () => {
+  const flow = workflow({ ...graph.jobs, approval: job([humanStep("approve", {
+    outcomes: { reject: rerunJobs(["work"], 2) },
+  })], ["work"]) }, {})
+  let state = applyPatch(paused, planCorrection(flow, paused, ["work"])!.patch)
+  function send(event: PipelineEvent) {
+    const result = interpret(flow, state, event)
+    state = applyPatch(state, result.patch)
+    return result.decisions.map(d => d.kind)
+  }
+  const reject = { kind: "step.completed", jobId: "approval", stepId: "approve", outcome: "reject" } as const
+  for (const round of [1, 2]) {
+    send({ kind: "human.paused" })
+    expect(send({ kind: "human.resumed" })).toEqual(["execute_step"])
+    expect(state.jobs.work?.attempts.edit).toBe(1)
+    expect(state.jobs.approval?.reruns.approve).toBe(round)
+    expect(send({ kind: "step.completed", jobId: "work", stepId: "edit" })).toContain("wait_human")
+    expect(state.jobs.approval?.steps.approve?.outputs).toEqual({})
+    expect(send(reject)).toEqual([round === 1 ? "execute_step" : "escalate"])
+  }
+  expect(send(reject)).toEqual(["noop"])
+  expect(send({ kind: "human.paused" })).toEqual(["noop"])
+  expect(send({ kind: "human.resumed" })).toEqual(["noop"])
+  expect(state.status).toBe("escalated")
+  expect(planCorrection(flow, { ...state, status: "paused" }, ["work"])).toBeNull()
 })
 
 test("a repeated human gate waits for a new human decision", () => {
