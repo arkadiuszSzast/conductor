@@ -6,6 +6,7 @@ import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
 import { Engine } from "./src/engine.ts"
+import { realAcpProcessSpawner } from "./src/acp/process.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
@@ -302,7 +303,7 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
 })
 
 test("cleanup requires an independent stop report and leaves the feature paused", async () => {
-  const { trust, install } = setup()
+  const { dir, trust, install } = setup()
   const operator = key("cleanup", "cleanup")
   install(operator.entry)
   const db = new Database(":memory:")
@@ -326,8 +327,21 @@ test("cleanup requires an independent stop report and leaves the feature paused"
       credentialsRevoked: true, leaseClosed: true, effects: "none" })
     expect(await submit()).toBe("unsafe_state")
     expect(store.hasUnresolvedRunnerFence(id)).toBe(true)
-    env.termination = async target => ({ ...target, attemptStopped: true, groupStopped: true,
-      credentialsRevoked: true, leaseClosed: true, effects: "none" })
+    const handle = realAcpProcessSpawner.spawn(["/bin/sleep", "10"], { cwd: dir, env: {} })
+    let exited = false
+    env.termination = async target => handle.groupAbsent?.() === true && exited ? { ...target, attemptStopped: true,
+      groupStopped: true, credentialsRevoked: true, leaseClosed: true, effects: "none" } : null
+    try {
+      expect(handle.groupAbsent?.()).toBe(false)
+      expect(await submit()).toBe("unsafe_state")
+      expect(store.hasUnresolvedRunnerFence(id)).toBe(true)
+      expect(store.correctionIdentity(id)?.revision).toBe(revision)
+    } finally {
+      handle.signal("SIGTERM")
+      await handle.exited
+      exited = true
+    }
+    expect(handle.groupAbsent?.()).toBe(true)
     const credential = store.issueCredential({ runId, attempt: 1, processGeneration: 0, tokenHash: "test", issuedAt: 0 })
     expect(await submit()).toBe("unsafe_state")
     store.revokeCredential(credential.id, "test")

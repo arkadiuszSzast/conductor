@@ -19,7 +19,7 @@
 - [ ] [server] Bind merge to the reviewed SHA. Repeat affected human gates. Preserve exhausted limits and escalate once.
 - [x] [test] Verify old workflows with and without launch evidence, changed policy, runner credentials, competing requests and conflicting request IDs.
 - [ ] [test] Verify restart, concurrent requests, stale decisions, uncertain execution, exhausted limits and normal resume.
-- [ ] [test] Test repeated human gates, resume after clarification, cleanup without dispatch and refusal with a live process.
+- [x] [test] Test repeated human gates, resume after clarification, cleanup without dispatch and refusal with a live process.
 - [x] [test] Test `unauthorized`, `decision_unverified`, revoked keys, missing artifacts and stale evidence after a new commit.
 - [x] [test] Replay a missing requirement and missing behavior in isolation. Verify one delivery and one escalation on exhaustion.
 - [x] [docs] Document the API, remaining allowance, policy installation, proof requirements and stable refusal codes.
