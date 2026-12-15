@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { computeActionDigest, type ActionManifest } from "@conductor/core"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { CorrectionProviders, ProviderClient } from "./src/correction-provider.ts"
+import { CorrectionProviders, ProviderClient, ProviderService } from "./src/correction-provider.ts"
 import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
@@ -105,7 +105,13 @@ function fixture() {
   const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
     boundaries: [{ job: "work", step: "send", operation: "push" }], decision: program("decision.js"), evidence: program("evidence.js") }
   const file = join(dir, "policy.json")
-  const providers = new CorrectionProviders(trust, fixtureExecutor, [])
+  const services = {
+    decision: new ProviderService("decision", policy.decision, trust, realProcessRunner),
+    evidence: new ProviderService("evidence", policy.evidence, trust, realProcessRunner),
+  }
+  const providers = new CorrectionProviders(trust, {
+    invoke: (role, provider, stdin) => services[role].handle(role, provider.digest, stdin),
+  }, [])
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
@@ -378,6 +384,27 @@ test -z "\${GH_TOKEN-}"
   }
   writeFileSync(path, "changed")
   await expect(executor.invoke("decision", provider, "fixture")).rejects.toThrow("Unverified provider client")
+})
+
+test("each service checks the role, local program and request before execution", async () => {
+  const { trust, policy, snapshot, save, file, providers } = fixture()
+  const decision = new ProviderService("decision", policy.decision, trust, realProcessRunner)
+  const evidence = new ProviderService("evidence", policy.evidence, trust, realProcessRunner)
+  save(policy)
+  const loaded = providers.load(file, snapshot)!.policy
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  const request = { version: 1 as const, project: "p", feature: "f", queue: "q", contract: "c".repeat(64),
+    scenarios, reference: "ok", revision: 1 }
+  const verified = await providers.resolve(loaded, request, true)
+  expect(verified?.value).toBe("approved")
+  const input = { version: 1 as const, runId: "fresh", candidate: "a".repeat(40), decision: verified!, scenarios }
+  expect(await providers.verify(loaded, input)).toHaveLength(1)
+  await expect(evidence.handle("decision", policy.evidence.digest, canonical(request))).rejects.toThrow("Unverified")
+  await expect(evidence.handle("evidence", policy.decision.digest, canonical(input))).rejects.toThrow("Unverified")
+  await expect(evidence.handle("evidence", policy.evidence.digest, canonical(request))).rejects.toThrow("Invalid")
+  await expect(decision.handle("decision", policy.decision.digest, canonical({ ...request, path: "other" }))).rejects.toThrow("Invalid")
+  writeFileSync(policy.evidence.path, "changed")
+  await expect(evidence.handle("evidence", policy.evidence.digest, canonical(input))).rejects.toThrow("Unverified")
 })
 
 test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {

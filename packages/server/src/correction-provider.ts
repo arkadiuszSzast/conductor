@@ -12,6 +12,26 @@ export interface ProviderExecutor {
   invoke(role: Role, provider: Readonly<Provider>, stdin: string): Promise<ProcessExecResult>
 }
 
+// Run in a single-role service, never in the daemon. Only the service selects the program.
+export class ProviderService {
+  constructor(private readonly role: Role, private readonly installed: Readonly<Provider>,
+    private readonly trust: CorrectionTrust, private readonly process: ProcessRunner) {}
+
+  async handle(role: string, digest: string, stdin: string): Promise<ProcessExecResult> {
+    const installed = this.installed
+    if (role !== this.role || digest !== installed.digest || Buffer.byteLength(stdin) > 1024 * 1024 ||
+        !Number.isSafeInteger(installed.timeoutMs) || installed.timeoutMs < 1 || installed.timeoutMs > 300000 ||
+        hash(this.trust.read(installed.path)) !== digest) throw new Error("Unverified provider request")
+    const input = JSON.parse(stdin)
+    const fields = this.role === "decision" ? "contract feature project queue reference revision scenarios version" :
+      "candidate decision runId scenarios version"
+    if (input?.version !== 1 || Object.keys(input).sort().join(" ") !== fields || canonical(input) !== stdin ||
+        !Array.isArray(input.scenarios) || !input.scenarios.length) throw new Error("Invalid provider request")
+    return this.process.exec([installed.path], { cwd: dirname(installed.path), exactEnv: true,
+      env: { LANG: "C" }, stdin, timeoutMs: installed.timeoutMs })
+  }
+}
+
 // The daemon runs only the fixed client. The service must match the role and
 // digest to its own installed program. It never receives an executable path.
 export class ProviderClient implements ProviderExecutor {
