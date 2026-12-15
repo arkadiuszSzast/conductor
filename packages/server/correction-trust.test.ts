@@ -6,7 +6,7 @@ import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
-import { correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
+import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
 import { featureState, jobRuntime } from "../core/testing.ts"
 import { actionStep, job, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
@@ -159,6 +159,45 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   writeFileSync(policy.evidence.path, "changed")
   expect(await providers.verify(loaded.policy, input)).toBeNull()
   expect(providers.load(file, snapshot)).toBeNull()
+})
+
+test("cleanup requires an independent stop report and leaves the feature paused", async () => {
+  const { trust, install } = setup()
+  const operator = key("cleanup", "cleanup")
+  install(operator.entry)
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const { id } = store.createFeature({ projectDir: "p", title: "test", slug: "test", workflow: "test" })
+    const runId = store.insertRun({ featureId: id, jobId: "work", stepId: "edit", attempt: 1, stepType: "agent" })
+    store.bindRunnerTransport({ runId, directory: "p", transport: "opencode", daemonGeneration: 1 })
+    store.fenceRunnerExecution({ runId, jobId: "work", stepId: "edit", reasonCode: "startup_recovery", diagnostic: "unknown" }, () => undefined)
+    store.setFeatureStatus(id, "paused")
+    const revision = store.correctionIdentity(id)!.revision
+    const payload = { runId, revision, confirmed: true }
+    const proof = operator.proof({ feature: id, requestId: "cleanup", expiresAt: 100, payloadDigest: contentDigest(payload) })
+    const env: CorrectionEnvironment = { trust, providers: new CorrectionProviders(trust, realProcessRunner, []),
+      policyPath: "", workflow: () => ({ state: "unregistered" }), inspect: async () => null,
+      now: () => 1, exclusive: (_, work) => work() }
+    const submit = () => cleanup(store, env, id, { payload, proof, expiresAt: 100, requestId: "cleanup" })
+    expect(await submit()).toBe("unsafe_state")
+    env.termination = async target => ({ ...target, attempt: 2, attemptStopped: true, groupStopped: true,
+      credentialsRevoked: true, leaseClosed: true, effects: "none" })
+    expect(await submit()).toBe("unsafe_state")
+    expect(store.hasUnresolvedRunnerFence(id)).toBe(true)
+    env.termination = async target => ({ ...target, attemptStopped: true, groupStopped: true,
+      credentialsRevoked: true, leaseClosed: true, effects: "none" })
+    const credential = store.issueCredential({ runId, attempt: 1, processGeneration: 0, tokenHash: "test", issuedAt: 0 })
+    expect(await submit()).toBe("unsafe_state")
+    store.revokeCredential(credential.id, "test")
+    expect(await submit()).toBe("accepted")
+    expect(store.getFence(runId)?.cleanupState).toBe("confirmed_terminated")
+    expect(store.getFeature(id)?.status).toBe("paused")
+    expect(store.listRuns(id)).toHaveLength(1)
+    expect(store.correctionIntent(id)).toEqual([])
+    expect(await submit()).toBe("stale_revision")
+  } finally { db.close() }
 })
 
 test("only independent launch evidence can fill a missing identity; it cannot override a recorded one", () => {

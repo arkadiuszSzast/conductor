@@ -148,7 +148,7 @@ export interface EngineControl {
   recoverableTargets?(featureId: string): readonly { readonly jobId: string; readonly stepId: string }[] | null
 }
 
-import { correct, type CorrectionEnvironment } from "./correction.ts"
+import { cleanup, correct, type CorrectionEnvironment } from "./correction.ts"
 
 export interface ApiDeps {
   readonly corrections?: CorrectionEnvironment
@@ -1366,13 +1366,14 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }
 
   async function featureCommand(request: Request, featureId: string, action: string, requestId: string): Promise<Response> {
-    if (action === "correct") {
+    if (action === "correct" || action === "cleanup") {
       if (!deps.corrections || config.auth.mode !== "bearer" || !bearerAuthorized(request)) {
         return error(requestId, "unauthorized", "Correction requires an authorized operator.")
       }
       const parsed = await readJsonBody(request)
       if (!parsed.ok) return error(requestId, "invalid_json", "Expected a signed request.")
-      const code = await correct(store, deps.corrections, featureId, parsed.body)
+      const command = action === "correct" ? correct : cleanup
+      const code = await command(store, deps.corrections, featureId, parsed.body)
       if (code === "accepted" || code === "duplicate") return json(200, { featureId, requestId: parsed.body.requestId, accepted: true }, requestId)
       return json(code === "unauthorized" ? 401 : 409, { error: { code, message: "Correction refused.", requestId } }, requestId)
     }

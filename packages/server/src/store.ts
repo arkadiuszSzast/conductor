@@ -936,8 +936,8 @@ export class Store implements RunnerSafetyStore {
     const now = this.clock.now()
     const state = initialFeatureState({ ...input, id: randomUUID() })
     this.db.run(
-      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated, workflow_digest)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated${input.workflowDigest == null ? "" : ", workflow_digest"})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.workflowDigest == null ? "" : ", ?"})`,
       [
         state.id,
         state.slug,
@@ -952,7 +952,7 @@ export class Store implements RunnerSafetyStore {
         null,
         now,
         now,
-        input.workflowDigest ?? null,
+        ...(input.workflowDigest == null ? [] : [input.workflowDigest]),
       ],
     )
     this.emit({ kind: "feature", featureId: state.id })
@@ -1250,7 +1250,9 @@ export class Store implements RunnerSafetyStore {
   private hasOpenExecution(feature: string): boolean {
     return !!this.db.query(`SELECT 1 WHERE
       EXISTS (SELECT 1 FROM run r WHERE r.feature_id = ?1 AND (
-        r.status IN ('running','uncertain') OR r.time_finished IS NULL OR r.pending_question IS NOT NULL OR
+        r.status='running' OR (r.status='uncertain' AND NOT EXISTS (SELECT 1 FROM runner_fence f WHERE f.run_id=r.id AND
+          f.resolved_at IS NOT NULL AND f.cleanup_state='confirmed_terminated' AND f.classification='no_effect')) OR
+        r.time_finished IS NULL OR r.pending_question IS NOT NULL OR
         EXISTS (SELECT 1 FROM runner_binding WHERE run_id=r.id AND phase!='concluded') OR
         EXISTS (SELECT 1 FROM runner_operation WHERE run_id=r.id AND phase NOT IN ('completed','not_sent')) OR
         EXISTS (SELECT 1 FROM runner_fence WHERE run_id=r.id AND (resolved_at IS NULL OR cleanup_state!='confirmed_terminated')) OR
@@ -2892,6 +2894,30 @@ export class Store implements RunnerSafetyStore {
     return this.db.query(`SELECT 1 FROM runner_fence f JOIN run r ON r.id = f.run_id
       WHERE r.feature_id = ? AND f.resolved_at IS NULL
         AND (f.classification IS NULL OR f.classification = 'unsafe') LIMIT 1`).get(featureId) !== null
+  }
+
+  confirmStoppedAttempt(target: { feature: string; runId: string; attempt: number; daemonGeneration: number; processGeneration: number },
+    revision: number, caller: string, requestId: string): boolean {
+    const { feature, runId } = target
+    const changed = this.db.transaction(() => {
+      const identity = this.correctionIdentity(feature)
+      if (identity?.revision !== revision || identity.state.status !== "paused") return false
+      const now = this.clock.now()
+      const updated = this.db.run(`UPDATE runner_fence SET cleanup_state='confirmed_terminated', resolved_at=?, resolution_note=?,
+        classification='no_effect', classified_at=? WHERE run_id=? AND resolved_at IS NULL AND (classification IS NULL OR classification='no_effect')
+        AND EXISTS (SELECT 1 FROM run r JOIN runner_binding b ON b.run_id=r.id WHERE r.id=runner_fence.run_id
+          AND r.feature_id=? AND r.attempt=? AND r.status='uncertain' AND r.pending_question IS NULL
+          AND b.phase='fenced' AND b.daemon_generation=? AND b.process_generation=?)
+        AND NOT EXISTS (SELECT 1 FROM run_credential WHERE run_id=runner_fence.run_id AND revoked_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM answer_delivery WHERE run_id=runner_fence.run_id AND status NOT IN ('delivered','cancelled'))`,
+        [now, JSON.stringify({ caller, requestId }), now, runId, feature, target.attempt, target.daemonGeneration, target.processGeneration])
+      if (!updated.changes) return false
+      this.db.run("UPDATE runner_binding SET phase='concluded', time_updated=? WHERE run_id=?", [now, runId])
+      this.db.run("UPDATE feature SET time_updated=? WHERE id=?", [now, feature])
+      return true
+    })()
+    if (changed) this.emit({ kind: "run", featureId: feature })
+    return changed
   }
 
   recordRunnerCleanup(runId: string, state: RunnerCleanupState): void {

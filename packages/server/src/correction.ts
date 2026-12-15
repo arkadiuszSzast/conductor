@@ -19,6 +19,7 @@ export interface DeliveryProof {
 }
 
 export interface CorrectionEnvironment {
+  termination?(target: Attempt): Promise<Termination | null>
   trust: CorrectionTrust
   providers: CorrectionProviders
   policyPath: string
@@ -27,6 +28,51 @@ export interface CorrectionEnvironment {
   // The host must hold the execution and publication lock through commit.
   exclusive<T>(feature: string, work: () => Promise<T>): Promise<T>
   inspect(state: FeatureState): Promise<DeliveryProof | null>
+}
+
+interface Attempt {
+  feature: string
+  runId: string
+  attempt: number
+  daemonGeneration: number
+  processGeneration: number
+}
+interface Termination extends Attempt {
+  groupStopped: true
+  attemptStopped: true
+  leaseClosed: true
+  credentialsRevoked: true
+  effects: "none"
+}
+
+export async function cleanup(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>) {
+  const identity = store.correctionIdentity(feature)
+  if (!identity || !fields(body, "expiresAt payload proof requestId") || typeof body.requestId !== "string" ||
+      !nonempty(body.requestId) || body.requestId.length > 128) return "unauthorized"
+  const request = { operation: "cleanup" as const, project: identity.project, feature, requestId: body.requestId,
+    expiresAt: body.expiresAt as number, payload: body.payload }
+  const authorize = () => env.trust.authorize(request, body.proof as Signature, env.now(), "operator")
+  const auth = authorize()
+  if (!auth) return "unauthorized"
+  try {
+    const data = body.payload as { confirmed: boolean; revision: number; runId: string }
+    if (!data || !fields(data, "confirmed revision runId") || data.confirmed !== true || !nonempty(data.runId)) return "unsafe_state"
+    return await env.exclusive(feature, async () => {
+      const current = store.correctionIdentity(feature)
+      if (!current || data.revision !== current.revision) return "stale_revision"
+      const run = store.getRunById(data.runId)
+      const binding = store.getRunnerBinding(data.runId)
+      if (!env.termination || current.state.status !== "paused" || run?.featureId !== feature || run.status !== "uncertain" ||
+          binding?.phase !== "fenced" || store.getFence(data.runId)?.resolvedAt !== null) return "unsafe_state"
+      const target = { feature, runId: data.runId, attempt: run.attempt, daemonGeneration: binding.daemonGeneration,
+        processGeneration: binding.processGeneration }
+      const result = await env.termination(target)
+      if (!result || canonical(result) !== canonical({ ...target, attemptStopped: true, groupStopped: true,
+        credentialsRevoked: true, leaseClosed: true, effects: "none" })) return "unsafe_state"
+      if (authorize()?.caller !== auth.caller) return "unauthorized"
+      return store.confirmStoppedAttempt(target, data.revision, auth.caller, request.requestId) ? "accepted" : "unsafe_state"
+    })
+  } catch { return "unsafe_state" }
 }
 
 interface Payload {
