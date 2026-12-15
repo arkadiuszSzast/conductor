@@ -916,8 +916,8 @@ export class Store implements RunnerSafetyStore {
     const now = this.clock.now()
     const state = initialFeatureState({ ...input, id: randomUUID() })
     this.db.run(
-      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated, workflow_digest)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         state.id,
         state.slug,
@@ -932,6 +932,7 @@ export class Store implements RunnerSafetyStore {
         null,
         now,
         now,
+        input.workflowDigest ?? null,
       ],
     )
     this.emit({ kind: "feature", featureId: state.id })

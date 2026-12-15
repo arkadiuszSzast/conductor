@@ -39,6 +39,20 @@ function writeProject(source: string = MINIMAL_WORKFLOW): string {
 }
 
 describe("WorkflowRegistry: valid load", () => {
+  it("pins the loaded bytes independently of file path and subsequent edits", () => {
+    const registry = new WorkflowRegistry()
+    const project = writeProject()
+    const initial = registry.register(project)
+    const copy = registry.register(writeProject())
+    if (!initial.ok || !copy.ok) throw new Error("registration failed")
+    const digest = initial.snapshot.workflowDigest
+    expect(digest).toMatch(/^[a-f0-9]{64}$/)
+    expect(copy.snapshot.workflowDigest).toBe(digest)
+    writeFileSync(join(project, "conductor.yaml"), MINIMAL_WORKFLOW + "\n")
+    expect(registry.resolve(project)?.workflowDigest).toBe(digest)
+    expect(registry.register(project).ok).toBe(true)
+    expect(registry.resolve(project)?.workflowDigest).not.toBe(digest)
+  })
   it("registers a project and resolves its parsed, validated workflow", () => {
     const project = writeProject()
     const registry = new WorkflowRegistry()
@@ -228,6 +242,15 @@ jobs:
     expect(binding?.manifest.name).toBe("git/push")
     expect(binding?.digest).toMatch(/^[0-9a-f]{64}$/)
     expect(registry.resolver(project)?.actionBindings).toBe(result.snapshot.actionBindings)
+    for (const change of [{ version: "1.1.0" }, { description: "Updated manifest" }]) {
+      const other = new WorkflowRegistry({ actionRegistry: {
+        registry: buildActionRegistry([{ manifest: { ...binding!.manifest, ...change }, sourcePath: binding!.sourcePath }]),
+        searchPaths: [],
+      } })
+      const updated = other.register(project)
+      if (!updated.ok) throw new Error("registration failed")
+      expect(updated.snapshot.workflowDigest).not.toBe(result.snapshot.workflowDigest)
+    }
   })
 
   it("an action step referring to an unresolvable action is invalid with a clear diagnostic", () => {

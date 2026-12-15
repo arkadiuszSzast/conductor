@@ -349,6 +349,17 @@ async function startedFeature(engine: Engine, projectDir = "/tmp/project") {
 
 // ---------------------------------------------------------------------------
 
+it("keeps the launch identity when the registry changes", async () => {
+  const def = workflow({ main: job([agentStep("start", "implementer", "start")]) }, roles)
+  let digest = "a".repeat(64)
+  const engine = makeEngine(def, {}, { workflows: () => ({ ...snapshotOf(def), workflowDigest: digest }) })
+  const first = await startedFeature(engine)
+  digest = "b".repeat(64)
+  await engine.pause(first.id)
+  const read = connection.db.query("SELECT workflow_digest FROM feature WHERE id = ?")
+  expect(read.get(first.id)).toEqual({ workflow_digest: "a".repeat(64) })
+})
+
 describe("command cancellation", () => {
   it.skipIf(!process.env.VISUAL_SUPERVISOR)("abandon of an actual capture command kills its detached supervised child", async () => {
     const pidfile = join(directory, 'capture-pid')

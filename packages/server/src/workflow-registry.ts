@@ -21,6 +21,7 @@
  */
 
 import { readFileSync, realpathSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { parseWorkflow, validateWorkflow } from "@conductor/core"
 import type { WorkflowDef } from "@conductor/core"
@@ -37,6 +38,7 @@ export interface WorkflowRegistryOptions {
 }
 
 export interface WorkflowSnapshot {
+  readonly workflowDigest?: string
   readonly projectDir: string
   readonly workflow: WorkflowDef
   readonly source: string
@@ -238,7 +240,7 @@ function loadWorkflow(canonicalDir: string, actionRegistry: LoadedActionRegistry
   // daemon operator configured, never supplied by the caller) and the
   // daemon's configured action registry search paths; those two must
   // use `diagnostic.safeMessage`, never `diagnostic.message`.
-  let raw: string
+  let raw: Buffer
   try {
     const info = statSync(sourcePath)
     if (!info.isFile()) {
@@ -249,14 +251,14 @@ function loadWorkflow(canonicalDir: string, actionRegistry: LoadedActionRegistry
       const message = `conductor.yaml exceeds ${MAX_SOURCE_BYTES} bytes`
       return { ok: false, diagnostics: [{ sourcePath, message, safeMessage: message }] }
     }
-    raw = readFileSync(sourcePath, "utf8")
+    raw = readFileSync(sourcePath)
   } catch (error) {
     const code = (error as { code?: string } | null)?.code
     const message = code === "ENOENT" ? "conductor.yaml not found" : `cannot read conductor.yaml: ${errorMessage(error)}`
     return { ok: false, diagnostics: [{ sourcePath, message, safeMessage: message }] }
   }
 
-  const parsed = parseWorkflow(raw)
+  const parsed = parseWorkflow(raw.toString("utf8"))
   if (!parsed.ok) {
     return {
       ok: false,
@@ -301,7 +303,13 @@ function loadWorkflow(canonicalDir: string, actionRegistry: LoadedActionRegistry
     actionBindings = reservation.reservation.actionBindings
   }
 
+  const actions = Object.keys(actionBindings).sort().map(key => {
+    const { jobId, stepId, uses, manifest, digest } = actionBindings[key]!
+    return [jobId, stepId, uses, manifest.name, manifest.version, digest]
+  })
+  const identity = JSON.stringify(["workflow/v1", raw.toString("base64"), actions])
   const snapshot: WorkflowSnapshot = deepFreeze({
+    workflowDigest: createHash("sha256").update(identity).digest("hex"),
     projectDir: canonicalDir,
     workflow: parsed.workflow,
     source: sourcePath,

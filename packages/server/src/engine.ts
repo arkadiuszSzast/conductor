@@ -319,6 +319,7 @@ export class Engine {
       slug: slugify(input.title),
       projectDir,
       workflow: snapshot.workflow.name,
+      workflowDigest: snapshot.workflowDigest ?? null,
       input: resolved.inputs,
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.pr !== undefined ? { pr: input.pr } : {}),

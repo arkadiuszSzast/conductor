@@ -20,6 +20,7 @@ import type {
 } from "@conductor/core"
 
 export interface CreateFeatureInput {
+  readonly workflowDigest?: string | null
   readonly title: string
   readonly slug: string
   readonly projectDir: string

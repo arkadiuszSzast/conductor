@@ -1,9 +1,9 @@
 ## 1. Correction boundary
 
 - [x] [core] Define eligibility, affected jobs and the remaining retry budget. Preserve preparation outputs.
-- [ ] [server] Implement scoped request signatures, key registration, rotation and revocation in protected daemon configuration.
+- [x] [server] Implement scoped request signatures, key registration, rotation and revocation in protected daemon configuration.
 - [ ] [server] Build the three versioned interfaces, signed policy loader and isolated provider calls in `packages/server`.
-- [ ] [server] Record resolved workflow identity at launch. Validate independent launch records for older features.
+- [x] [server] Record resolved workflow identity at launch. Validate independent launch records for older features.
 - [ ] [review] Obtain a security review of authorization, provider isolation and publication credentials before activation.
 - [x] [db] Plan and test an additive migration for workflow digest, monotonic revision and unique feature and request receipts on temporary data.
 - [ ] [server] Verify scoped caller authority, owner decision, scenario links, signed policy, original workflow identity and local and remote state.
