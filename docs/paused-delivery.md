@@ -24,6 +24,10 @@ The process test starts a client and two services under one account. Each servic
 
 `acpTermination` accepts only an ACP attempt with evidence that the executor stopped the process group. It rejects a bound session, a possible prompt delivery or a pending answer. The store repeats these tests before it records cleanup. A missing record or an OpenCode interrupt gives no proof.
 
+The offline test starts an ACP test process and a child process. The test process does not answer the session request. The test passes the executor's cleanup result to the store. Only then can the signed cleanup request succeed. This test does not establish process isolation on the deployment host.
+
+After correction, the engine starts each agent in a separate session. It omits the old title, parent session and recovery notes. It checks the decision again before it sends the first prompt.
+
 `gitInspection` compares the checkout path, branch and commit with the trusted target and reads the exact remote branch. The local reader must run in isolation without credentials. The remote reader needs independent read access. An unavailable remote gives no proof of absence. The host must still supply independent evidence of prior publication, isolation, approvals, reviews and archive contents.
 
 ## Commands

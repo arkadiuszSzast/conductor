@@ -11,6 +11,7 @@ import { correctionLock } from "./src/correction-lock.ts"
 import { Engine } from "./src/engine.ts"
 import type { SessionClient } from "./src/ports.ts"
 import { realAcpProcessSpawner } from "./src/acp/process.ts"
+import { ManagedSessions } from "./src/acp/sessions.ts"
 import { issueRunCredential, verifyRunCredential } from "./src/run-auth.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
@@ -706,6 +707,46 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   expect(await providers.verify(loaded.policy, input)).toBeNull()
   expect(providers.load(file, snapshot)).toBeNull()
 })
+
+test("signed cleanup consumes real ACP teardown evidence after a lost create response", async () => {
+  const { dir, trust, install } = setup()
+  const operator = key("cleanup", "cleanup")
+  install(operator.entry)
+  const db = new Database(":memory:")
+  runMigrations(db)
+  const store = new Store(db)
+  const { id } = store.createFeature({ projectDir: "p", title: "test", slug: "test", workflow: "test" })
+  const runId = store.insertRun({ featureId: id, jobId: "work", stepId: "edit", attempt: 1, stepType: "agent" })
+  const binding = store.bindRunnerTransport({ runId, directory: dir, transport: "acp", daemonGeneration: 1 })
+  const sessions = new ManagedSessions({ store, generation: 1, spawner: realAcpProcessSpawner,
+    command: process.execPath, args: [join(import.meta.dir, "fake-acp-agent-with-descendant.ts"), "--lose-create-response"],
+    bindings: { build: { mode: "build" } }, permissions: { allowKinds: [] }, allowedRoots: [dir], env: {}, maxConcurrent: 1,
+    deadlines: { startupMs: 1500, writeMs: 1000, cancelMs: 100, killMs: 500 } })
+  try {
+    const prepared = await sessions.prepare({ projectDir: dir, directory: dir, agent: "build" })
+    if (!prepared.ok) throw new Error(prepared.diagnostic)
+    const issued = issueRunCredential(store, { runId, attempt: 1, processGeneration: binding.processGeneration, nowMs: 1 })
+    await expect(sessions.createSession({ title: "test", runId, directory: dir, reservationId: prepared.reservationId }))
+      .rejects.toMatchObject({ delivery: "unknown" })
+    expect(store.findOperation(runId, "create", runId)?.diagnosticCode).toBe("create_response_lost")
+    store.fenceRunnerExecution({ runId, jobId: "work", stepId: "edit", reasonCode: "lost_create_response", diagnostic: "lost" }, () => undefined)
+    expect(verifyRunCredential(store, issued.token, Date.now())).toEqual({ ok: false, reason: "revoked" })
+    store.setFeatureStatus(id, "paused")
+    const payload = { runId, revision: store.correctionIdentity(id)!.revision, confirmed: true }
+    const proof = operator.proof({ feature: id, requestId: "cleanup", expiresAt: 100, payloadDigest: contentDigest(payload) })
+    const env: CorrectionEnvironment = { trust, providers: new CorrectionProviders(trust, fixtureExecutor, []),
+      policyPath: "", workflow: () => ({ state: "unregistered" }), inspect: async () => null,
+      now: () => 1, exclusive: correctionLock(dir), termination: acpTermination(store) }
+    const submit = () => cleanup(store, env, id, { payload, proof, expiresAt: 100, requestId: "cleanup" })
+    expect(await submit()).toBe("unsafe_state")
+    store.recordRunnerCleanup(runId, await sessions.cleanupRun(runId, null))
+    expect(await submit()).toBe("accepted")
+    expect(store.getFeature(id)?.status).toBe("paused")
+    expect(store.hasOpenExecution(id)).toBe(false)
+    expect(store.listRuns(id)).toHaveLength(1)
+    expect(await sessions.cleanupRun(runId, null)).toBe("unconfirmed")
+  } finally { await sessions.stop(); db.close() }
+}, 10000)
 
 test("ACP needs matching executor evidence and no possible prompt effects", async () => {
   const db = new Database(":memory:")
