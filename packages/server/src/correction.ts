@@ -66,6 +66,23 @@ interface Termination extends Attempt {
   effects: "none"
 }
 
+// Only the ACP executor records group termination. An interrupt or an operator statement is insufficient.
+export function acpTermination(store: Store): NonNullable<CorrectionEnvironment["termination"]> {
+  return async target => {
+    const binding = store.getRunnerBinding(target.runId)
+    const fence = store.getFence(target.runId)
+    const run = store.getRunById(target.runId)
+    const evidence = fence?.evidence
+    if (binding?.transport !== "acp" || binding.phase !== "fenced" || binding.daemonGeneration !== target.daemonGeneration ||
+        binding.processGeneration !== target.processGeneration || run?.featureId !== target.feature || run.attempt !== target.attempt ||
+        run.status !== "uncertain" || run.sessionId !== null || binding.remoteSessionId !== null ||
+        fence?.resolvedAt !== null || fence.cleanupState !== "confirmed_terminated" ||
+        evidence?.sessionBound !== false || evidence.promptLeftPrepared !== false || evidence.pendingAnswerDelivery !== false ||
+        !store.attemptReleased(target.feature, target.runId)) return null
+    return { ...target, attemptStopped: true, groupStopped: true, credentialsRevoked: true, leaseClosed: true, effects: "none" }
+  }
+}
+
 type Refusal = "unauthorized" | "unsafe_state" | "stale_revision" | "scope_revision_required" | "workflow_unverified" | "decision_unverified"
 
 export async function cleanup(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>): Promise<Refusal | "accepted"> {

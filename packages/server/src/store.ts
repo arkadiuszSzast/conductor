@@ -2977,16 +2977,30 @@ export class Store implements RunnerSafetyStore {
         AND (f.classification IS NULL OR f.classification = 'unsafe') LIMIT 1`).get(featureId) !== null
   }
 
+  attemptReleased(feature: string, runId: string): boolean {
+    return !this.db.query(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM run WHERE feature_id=?1 AND status='running') OR
+      EXISTS (SELECT 1 FROM run_credential WHERE run_id=?2 AND revoked_at IS NULL) OR
+      EXISTS (SELECT 1 FROM answer_delivery WHERE run_id=?2 AND status NOT IN ('delivered','cancelled'))`).get(feature, runId)
+  }
+
   confirmStoppedAttempt(target: { feature: string; runId: string; attempt: number; daemonGeneration: number; processGeneration: number },
     revision: number, caller: string, requestId: string): boolean {
     const { feature, runId } = target
     const changed = this.db.transaction(() => {
       const identity = this.correctionIdentity(feature)
       if (identity?.revision !== revision || identity.state.status !== "paused") return false
-      if (this.db.query(`SELECT 1 WHERE
-        EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed') OR
-        EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
-        EXISTS (SELECT 1 FROM run WHERE feature_id=?1 AND status='running')`).get(feature)) return false
+      if (!this.attemptReleased(feature, runId)) return false
+      const binding = this.getRunnerBinding(runId)
+      if (binding?.transport === "acp") {
+        const fence = this.getFence(runId)
+        const evidence = fence?.evidence
+        if (binding.remoteSessionId !== null || this.getRunById(runId)?.sessionId !== null ||
+            fence?.cleanupState !== "confirmed_terminated" || evidence?.sessionBound !== false ||
+            evidence.promptLeftPrepared !== false || evidence.pendingAnswerDelivery !== false) return false
+      }
       const now = this.clock.now()
       const updated = this.db.run(`UPDATE runner_fence SET cleanup_state='confirmed_terminated', resolved_at=?, resolution_note=?,
         classification='no_effect', classified_at=? WHERE run_id=? AND resolved_at IS NULL AND (classification IS NULL OR classification='no_effect')

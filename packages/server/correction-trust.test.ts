@@ -12,7 +12,7 @@ import { realAcpProcessSpawner } from "./src/acp/process.ts"
 import { issueRunCredential, verifyRunCredential } from "./src/run-auth.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
-import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
+import { acpTermination, cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
 import { featureState, jobRuntime } from "../core/testing.ts"
 import { actionStep, agentStep, commandStep, humanStep, job, rerunJobs, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
@@ -646,6 +646,38 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   writeFileSync(policy.evidence.path, "changed")
   expect(await providers.verify(loaded.policy, input)).toBeNull()
   expect(providers.load(file, snapshot)).toBeNull()
+})
+
+test("ACP needs matching executor evidence and no possible prompt effects", async () => {
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const inspect = acpTermination(store)
+    for (const sent of [true, false]) {
+      const { id } = store.createFeature({ projectDir: "p", title: "test", slug: `test-${sent}`, workflow: "test" })
+      const runId = store.insertRun({ featureId: id, jobId: "work", stepId: "edit", attempt: 1, stepType: "agent" })
+      const binding = store.bindRunnerTransport({ runId, directory: "p", transport: "acp", daemonGeneration: 1 })
+      const target = { feature: id, runId, attempt: 1, daemonGeneration: 1, processGeneration: binding.processGeneration }
+      const op = store.claimOperation({ runId, kind: "prompt", logicalKey: runId, payloadDigest: "test", ownerGeneration: 1 })
+      if (sent) expect(store.transitionOperationPhase(op.id, "prepared", "sending")).toBe(true)
+      store.fenceRunnerExecution({ runId, jobId: "work", stepId: "edit", reasonCode: "startup_recovery", diagnostic: "unknown" }, () => undefined)
+      store.setFeatureStatus(id, "paused")
+      expect(await inspect(target)).toBeNull()
+      store.recordRunnerCleanup(runId, "operator_attested")
+      expect(await inspect(target)).toBeNull()
+      store.recordRunnerCleanup(runId, "confirmed_terminated")
+      expect(await inspect({ ...target, processGeneration: target.processGeneration + 1 })).toBeNull()
+      if (sent) expect(await inspect(target)).toBeNull()
+      else expect(await inspect(target)).toEqual({ ...target, attemptStopped: true, groupStopped: true,
+        credentialsRevoked: true, leaseClosed: true, effects: "none" })
+      const revision = store.correctionIdentity(id)!.revision
+      store.recordRunnerCleanup(runId, "unconfirmed")
+      expect(store.confirmStoppedAttempt(target, revision, "operator", runId)).toBe(false)
+      store.recordRunnerCleanup(runId, "confirmed_terminated")
+      expect(store.confirmStoppedAttempt(target, revision, "operator", runId)).toBe(!sent)
+    }
+  } finally { db.close() }
 })
 
 test("cleanup requires an independent stop report and leaves the feature paused", async () => {
