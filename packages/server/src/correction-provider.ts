@@ -1,10 +1,29 @@
 import { createHash } from "node:crypto"
 import { dirname } from "node:path"
-import type { ProcessRunner } from "./ports.ts"
+import type { ProcessExecResult, ProcessRunner } from "./ports.ts"
 import { canonical, contentDigest, CorrectionTrust } from "./correction-trust.ts"
 import type { WorkflowSnapshot } from "./workflow-registry.ts"
 
 interface Provider { path: string; digest: string; timeoutMs: number }
+type Role = "decision" | "evidence"
+
+export interface ProviderExecutor {
+  invoke(role: Role, provider: Readonly<Provider>, stdin: string): Promise<ProcessExecResult>
+}
+
+// The daemon runs only the fixed client. The service must match the role and
+// digest to its own installed program. It never receives an executable path.
+export class ProviderClient implements ProviderExecutor {
+  constructor(private readonly trust: CorrectionTrust, private readonly process: ProcessRunner,
+    private readonly client: { path: string; digest: string }) {}
+
+  async invoke(role: Role, provider: Readonly<Provider>, stdin: string) {
+    const { path, digest } = this.client
+    if (path === provider.path || hash(this.trust.read(path)) !== digest) throw new Error("Unverified provider client")
+    return this.process.exec([path, role, provider.digest], { cwd: dirname(path), exactEnv: true,
+      env: { LANG: "C" }, stdin, timeoutMs: provider.timeoutMs })
+  }
+}
 interface Policy {
   repair?: { job: string; step: string; outcome: string }
   version: 1
@@ -60,7 +79,7 @@ function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
 }
 
 export class CorrectionProviders {
-  constructor(private readonly trust: CorrectionTrust, private readonly process: ProcessRunner,
+  constructor(private readonly trust: CorrectionTrust, private readonly executor: ProviderExecutor,
     private readonly excluded: readonly string[]) {}
 
   private checkProvider(provider: Provider) {
@@ -91,12 +110,11 @@ export class CorrectionProviders {
     } catch { return null }
   }
 
-  private async invoke(provider: Provider, request: DecisionRequest | EvidenceRequest) {
+  private async invoke(role: Role, provider: Provider, request: DecisionRequest | EvidenceRequest) {
     this.checkProvider(provider)
     const stdin = canonical(request)
     if (Buffer.byteLength(stdin) > 1024 * 1024) return null
-    const result = await this.process.exec([provider.path], { cwd: dirname(provider.path), exactEnv: true,
-      env: { LANG: "C" }, stdin, timeoutMs: provider.timeoutMs })
+    const result = await this.executor.invoke(role, provider, stdin)
     // A clipped response can end in valid JSON. Refuse the capture limit itself.
     if (result.code !== 0 || Buffer.byteLength(result.stdout) >= 256 * 1024 || result.stdout.includes("\ufffd")) return null
     return JSON.parse(result.stdout)
@@ -105,7 +123,7 @@ export class CorrectionProviders {
   async resolve(policy: Policy, request: DecisionRequest, reserved: boolean): Promise<Decision | null> {
     try {
       if (request.project !== policy.project || !unique(request.scenarios.map(canonical))) return null
-      const response = await this.invoke(policy.decision, request)
+      const response = await this.invoke("decision", policy.decision, request)
       if (response.version !== 1 || canonical(request) !== canonical(response.request) || response.accepted !== true ||
           response.human !== true || !text(response.owner) || canonical(response.votes) !== canonical(policy.approvals.votes) ||
           (reserved ? !text(response.value) : response.value !== null)) return null
@@ -126,7 +144,7 @@ export class CorrectionProviders {
       const remaining = new Set(request.scenarios.map(canonical))
       const clarified = new Set(scenarios.map(canonical))
       if (!clarified.size || [...clarified].some(id => !remaining.has(id))) return null
-      const result = await this.invoke(policy.evidence, request)
+      const result = await this.invoke("evidence", policy.evidence, request)
       if (result.version !== 1 || !Array.isArray(result.results)) return null
       const records: string[] = []
       const failed: Scenario[] = []

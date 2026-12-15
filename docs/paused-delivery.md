@@ -12,6 +12,10 @@ The publication request excludes the working directory, action manifest and proc
 
 Keep correction disabled until a second review accepts the implementation. Test the publisher, process termination and provider isolation with separate system accounts first.
 
+`ProviderClient` calls a fixed client program. It sends the provider role and digest as arguments and the request on standard input. The client must contact a separate service for each role. Each service must compare the digest with its installed program before execution. Never use a path from the request. If the service fails, refuse the operation. Only the test adapter runs provider programs directly.
+
+The Linux account test uses temporary files and two unprivileged user IDs. It tests file permissions and a changed client program. It does not test the installed services or network restrictions.
+
 ## Commands
 
 Read `revision` and `clarificationUsed` from `GET /v1/features/{id}`. Each feature permits one accepted correction. A refusal consumes no allowance. A correction does not renew attempt or review limits.

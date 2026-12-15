@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { CorrectionProviders } from "./src/correction-provider.ts"
-import { FixtureTrust } from "./test/correction/fixture-trust.ts"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { CorrectionProviders, ProviderClient } from "./src/correction-provider.ts"
+import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
@@ -104,7 +104,7 @@ function fixture() {
   const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
     boundaries: [{ job: "work", step: "send", operation: "push" }], decision: program("decision.js"), evidence: program("evidence.js") }
   const file = join(dir, "policy.json")
-  const providers = new CorrectionProviders(trust, realProcessRunner, [])
+  const providers = new CorrectionProviders(trust, fixtureExecutor, [])
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
@@ -189,6 +189,43 @@ test("the engine repairs a verified failure once in the same delivery and escala
     expect(store.getTransitions("f").filter(t => t.decisions.some(d => d.kind === "escalate"))).toHaveLength(1)
     expect(db.query("SELECT feature_id, position FROM change_queue_entry").all()).toEqual([{ feature_id: "f", position: 7 }])
   } finally { db.close() }
+})
+
+const accountTest = process.geteuid?.() === 0 && existsSync("/usr/bin/setpriv") ? test : test.skip
+accountTest("a fixed provider client drops privileges and cannot read daemon files or use a changed client", async () => {
+  const { dir, trust } = setup()
+  chmodSync(dir, 0o711)
+  for (const name of ["database", "keys", "publisher"]) writeFileSync(join(dir, name), "fixture", { mode: 0o600 })
+  const path = join(dir, "client")
+  const code = `#!/bin/sh
+set -eu
+case "$1" in
+  decision) account=65534 ;;
+  evidence) account=65533 ;;
+  *) exit 1 ;;
+esac
+exec /usr/bin/setpriv --no-new-privs --reuid="$account" --regid="$account" --clear-groups --bounding-set=-all -- /bin/sh ./probe "$account"
+`
+  writeFileSync(path, code, { mode: 0o700 })
+  writeFileSync(join(dir, "probe"), `set -eu
+test "$(/usr/bin/id -u)" = "$1"
+test "$(/usr/bin/id -G)" = "$1"
+for name in database keys publisher; do
+  if /bin/cat "$name" >/dev/null 2>&1 || test -w "$name"; then exit 2; fi
+done
+test ! -w .
+test -z "\${GH_TOKEN-}"
+/bin/cat
+`, { mode: 0o644 })
+  const executor = new ProviderClient(trust, realProcessRunner, { path, digest: createHash("sha256").update(code).digest("hex") })
+  const provider = { path: join(dir, "not-executed"), digest: "b".repeat(64), timeoutMs: 2000 }
+  for (const role of ["decision", "evidence"] as const) {
+    const result = await executor.invoke(role, provider, "fixture")
+    expect(result.code).toBe(0)
+    expect(result.stdout).toBe("fixture")
+  }
+  writeFileSync(path, "changed")
+  await expect(executor.invoke("decision", provider, "fixture")).rejects.toThrow("Unverified provider client")
 })
 
 test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
@@ -353,7 +390,7 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     const revision = store.correctionIdentity(id)!.revision
     const payload = { runId, revision, confirmed: true }
     const proof = operator.proof({ feature: id, requestId: "cleanup", expiresAt: 100, payloadDigest: contentDigest(payload) })
-    const env: CorrectionEnvironment = { trust, providers: new CorrectionProviders(trust, realProcessRunner, []),
+    const env: CorrectionEnvironment = { trust, providers: new CorrectionProviders(trust, fixtureExecutor, []),
       policyPath: "", workflow: () => ({ state: "unregistered" }), inspect: async () => null,
       now: () => 1, exclusive: (_, work) => work() }
     const submit = () => cleanup(store, env, id, { payload, proof, expiresAt: 100, requestId: "cleanup" })
