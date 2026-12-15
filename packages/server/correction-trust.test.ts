@@ -739,6 +739,13 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
       { publication: { featureId: "f", revision: revision - 1 } }).claimed).toBe(false)
     expect(store.getRunById(runId)?.status).toBe("running")
     local.publication = { reviewedHead: local.head, archiveMatches: true, remoteHead: null, base: "main", pr: null }
+    for (const base of [undefined, null, ["main"], "", "local"]) {
+      env.inspect = async () => JSON.parse(JSON.stringify({ ...local, publication: { ...local.publication, base } }))
+      expect(await send()).toBeNull()
+    }
+    env.inspect = async () => JSON.parse(JSON.stringify({ ...local, remote: "present", unpublished: false,
+      publication: { ...local.publication, remoteHead: [local.head] } }))
+    expect(await send()).toBeNull()
     env.inspect = async () => JSON.parse(JSON.stringify({ ...local, unpublished: "false" }))
     expect(await send()).toBeNull()
     env.inspect = async () => JSON.parse(JSON.stringify({ ...local, remote: "present", unpublished: undefined,

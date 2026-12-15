@@ -30,6 +30,8 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     if (!proof || !target || !state.branch || proof.clean !== true || proof.isolated !== true || proof.stopped !== true ||
         !["present", "absent"].includes(proof.remote) || proof.unpublished !== (proof.remote === "absent") ||
         target.archiveMatches !== true || target.reviewedHead !== proof.head ||
+        typeof target.base !== "string" || !/^[\w][\w./-]*$/.test(target.base) || target.base === state.branch ||
+        (target.pr !== null && (!Number.isSafeInteger(target.pr) || target.pr < 1)) ||
         proof.contract !== decision.request.contract || proof.queue !== decision.request.queue ||
         scenarioDigest(proof) !== receipt.scenarioDigest) return null
     const observed = canonical(proof)
@@ -37,7 +39,7 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       if (inputs.branch !== state.branch || (inputs.remote ?? "origin") !== "origin") return null
       if (proof.remote === "absent") {
         if (target.remoteHead !== null || state.pr !== null || target.pr !== null) return null
-      } else if (!target.remoteHead || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(target.remoteHead) ||
+      } else if (typeof target.remoteHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(target.remoteHead) ||
           target.pr !== state.pr) return null
     } else {
       if (proof.remote !== "present" || proof.unpublished !== false || target.remoteHead !== proof.head) return null
