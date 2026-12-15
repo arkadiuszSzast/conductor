@@ -41,10 +41,13 @@ export async function publishFromMirror(inner: ProcessRunner, target: Publicatio
       if (remote && args[1] === "origin") {
         if (args[2] !== "--delete" || args[3] !== branch) throw new Error("Unexpected cleanup branch.")
         const ref = `refs/heads/${branch}`
-        args = ["push", `--force-with-lease=${ref}:${verifiedHead}`, "--", url, `:${ref}`]
+        args = ["push", "--no-follow-tags", "--no-recurse-submodules", `--force-with-lease=${ref}:${verifiedHead}`, "--", url, `:${ref}`]
       }
       if (remote && args[args.indexOf("--") + 1] !== url) throw new Error("Unexpected remote.")
-      if (args[0] === "branch" && args[2] !== branch) throw new Error("Unexpected local branch.")
+      if (args[0] === "branch") {
+        if (args[1] !== "-D" || args[2] !== branch) throw new Error("Unexpected local branch.")
+        args = ["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, verifiedHead]
+      }
       return inner.exec(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper=",
         "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
         ...(remote ? ["-c", "credential.helper=!gh auth git-credential"] : []), ...args],

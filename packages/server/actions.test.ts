@@ -238,6 +238,25 @@ describe("git/push", () => {
     }
     expect(process_.argv().at(-1)?.slice(-2)).toEqual(["https://github.com/org/project.git", `${publication.verifiedHead}:refs/heads/feat/x`])
   })
+  it("checks the merged PR before deleting only the verified branch revision", async () => {
+    const info = { number: 42, headRefOid: publication.verifiedHead, headRefName: mirror.branch, baseRefName: mirror.base, isCrossRepository: false }
+    for (const change of [{}, { number: 43 }, { headRefName: "other" }, { baseRefName: "other" }, { isCrossRepository: true }, { mergeCommit: null }]) {
+      const process_ = new FakeProcess()
+      process_.handlers = [() => ok("true"), () => ok(publication.verifiedHead), () => ok(JSON.stringify({ ...info, state: "OPEN" })),
+        () => ok(), () => ok(JSON.stringify({ ...info, state: "MERGED", mergeCommit: { oid: "c".repeat(40) }, ...change }))]
+      const result = await publishFromMirror(process_, mirror, { ...publication, operation: "merge", pr: 42,
+        verifiedRemoteHead: publication.verifiedHead, resolveThreads: false, deleteBranch: true })
+      const valid = Object.keys(change).length === 0
+      expect(result.ok).toBe(valid)
+      expect(process_.argv()[3]?.slice(-2)).toEqual(["--match-head-commit", publication.verifiedHead])
+      expect(process_.calls.length).toBe(valid ? 7 : 5)
+      if (valid) {
+        const ref = `refs/heads/${mirror.branch}`
+        expect(process_.argv()[5]?.slice(-4)).toEqual([`--force-with-lease=${ref}:${publication.verifiedHead}`, "--", "https://github.com/org/project.git", `:${ref}`])
+        expect(process_.argv()[6]?.slice(-5)).toEqual(["update-ref", "--no-deref", "-d", ref, publication.verifiedHead])
+      }
+    }
+  })
   it("rejects a checkout, stale mirror or retargeted PR before any write", async () => {
     for (const failure of ["checkout", "stale", "retargeted"]) {
       const process_ = new FakeProcess()
@@ -465,8 +484,9 @@ describe("github/pr-merge", () => {
     const verifiedHead = "a".repeat(40)
     for (const headRefOid of [verifiedHead, "b".repeat(40)]) {
       const process_ = new FakeProcess()
-      process_.handlers = [() => fail(1, "already merged"), () => ok(JSON.stringify({ state: "MERGED", headRefOid, mergeCommit: { oid: "abc" } }))]
-      const result = await githubPrMerge(ctx({ pr: 9, resolve_threads: false, delete_branch: false }, { verifiedHead }), deps(process_))
+      process_.handlers = [() => fail(1, "already merged"), () => ok(JSON.stringify({ number: 9, headRefName: "local", baseRefName: "main",
+        isCrossRepository: false, state: "MERGED", headRefOid, mergeCommit: { oid: "c".repeat(40) } }))]
+      const result = await githubPrMerge(ctx({ pr: 9, branch: "local", base: "main", resolve_threads: false, delete_branch: false }, { verifiedHead }), deps(process_))
       expect(process_.argv()[0]).toEqual(["gh", "pr", "merge", "9", "--squash", "--match-head-commit", verifiedHead])
       expect(result.status).toBe(headRefOid === verifiedHead ? "succeeded" : "failed")
     }
