@@ -65,10 +65,11 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     const verification = randomUUID()
     const evidence = await env.providers.evaluate(loaded.policy, { version: 1, runId: verification, candidate: proof.head,
       decision, scenarios: proof.scenarios })
-    if (!evidence || !await check()) return null
+    if (!evidence) return null
     const latest = await env.inspect(state)
+    if (!latest || canonical(latest) !== observed || !await check()) return null
     const registered = env.workflow(project)
-    if (!latest || canonical(latest) !== observed || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
+    if (canonical(latest) !== observed || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
         !env.providers.load(env.policyPath, registered.snapshot, policyDigest) ||
         !store.recordPublicationEvidence(featureId, revision, runId, verification, proof.head, evidence.records)) return null
     if (evidence.failed.length) {

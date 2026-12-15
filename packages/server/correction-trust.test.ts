@@ -347,7 +347,7 @@ test -z "\${GH_TOKEN-}"
 })
 
 test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
-  const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
+  const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
   expect(providers.load(file, snapshot)).toBeNull()
   save({ ...policy, boundaries: [] })
   expect(providers.load(file, snapshot)).toBeNull()
@@ -355,6 +355,10 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   expect(providers.load(file, snapshot)).toBeNull()
   save(policy)
   const loaded = providers.load(file, snapshot)!
+  const missingMerge = workflow({ work: job([step, actionStep("merge", "github/pr-merge@v1")]) }, {})
+  expect(providers.load(file, { ...snapshot, workflow: missingMerge })).toBeNull()
+  const wrongAction = workflow({ work: job([actionStep("send", "github/pr-create@v1")]) }, {})
+  expect(providers.load(file, { ...snapshot, workflow: wrongAction })).toBeNull()
   expect(loaded.digest).toBe(contentDigest(policy))
   expect(providers.load(file, snapshot, "different")).toBeNull()
   const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
@@ -414,6 +418,20 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     }
     expect(await submit("a")).toBe("unsafe_state")
     local.remote = "absent"
+    const resolve = providers.resolve.bind(providers)
+    let revoked = false
+    providers.resolve = async (...args) => revoked ? null : resolve(...args)
+    const revokeOnFinalInspection = () => {
+      reads = 0
+      env.inspect = async () => {
+        if (++reads === 2) revoked = true
+        return local
+      }
+    }
+    revokeOnFinalInspection()
+    expect(await submit("a")).toBe("decision_unverified")
+    expect(store.clarification("f")).toBeNull()
+    revoked = false
     env.inspect = async () => local
     expect(store.getFeature("f")).toEqual(state)
     const other = new Database(path)
@@ -466,6 +484,11 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     }
     expect(await send()).toBeNull()
     local.head = input.candidate
+    revokeOnFinalInspection()
+    expect(await send()).toBeNull()
+    expect(revoked).toBe(true)
+    expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([])
+    revoked = false
     env.inspect = async () => local
     expect(sent).toEqual([])
     expect((await send())?.ok).toBe(true)

@@ -65,6 +65,18 @@ const unique = (values: string[]) => Array.isArray(values) && values.length > 0 
 const actions = { push: "git/push", merge: "github/pr-merge", create: "github/pr-create" }
 
 function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
+  const declared = new Set<string>()
+  for (const [job, definition] of Object.entries(snapshot.workflow.jobs)) {
+    for (const step of definition.steps) {
+      if (step.type !== "action") continue
+      const key = JSON.stringify([job, step.id])
+      const binding = snapshot.actionBindings[key]
+      if (!binding || declared.has(key) || binding.jobId !== job || binding.stepId !== step.id ||
+          binding.uses !== step.uses || step.uses.split("@")[0] !== binding.manifest.name) return false
+      declared.add(key)
+    }
+  }
+  if (declared.size !== Object.keys(snapshot.actionBindings).length) return false
   for (const { manifest } of Object.values(snapshot.actionBindings)) {
     const publishes = Object.values(actions).includes(manifest.name)
     if (manifest.run.kind !== "inprocess") return false

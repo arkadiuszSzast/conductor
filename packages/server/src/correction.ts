@@ -167,7 +167,10 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
       if (count && count !== d.scenarios.length) return "scope_revision_required"
       const decision = await env.providers.resolve(policy, d, count > 0)
       if (!decision) return "decision_unverified"
-      if (canonical(await env.inspect(current.state)) !== observed) return "unsafe_state"
+      const latestProof = await env.inspect(current.state)
+      if (!latestProof || canonical(latestProof) !== observed) return "unsafe_state"
+      if (canonical(await env.providers.resolve(policy, d, count > 0)) !== canonical(decision)) return "decision_unverified"
+      if (canonical(latestProof) !== observed) return "unsafe_state"
       const latest = env.workflow(project)
       if (latest.state !== "valid" || latest.snapshot !== snapshot || !env.providers.load(env.policyPath, snapshot, digest) ||
           !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
