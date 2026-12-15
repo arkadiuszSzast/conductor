@@ -8,7 +8,7 @@
 - [x] [db] Plan and test an additive migration for workflow digest, monotonic revision and unique feature and request receipts on temporary data.
 - [ ] [server] Verify scoped caller authority, owner decision, scenario links, signed policy, original workflow identity and local and remote state.
 - [ ] [server] Separate cleanup from dispatch. Retire obsolete waits and retries atomically. Reject uncertain effects and stale callbacks.
-- [ ] [server] Record the correction and state transition atomically. Reject conflicting requests and return the original result for duplicates.
+- [x] [server] Record the correction and state transition atomically. Reject conflicting requests and return the original result for duplicates.
 
 ## 2. Repeat affected work
 

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { AcceptedReview } from "./review.ts"
+import type { Decision as OwnerDecision } from "./correction-provider.ts"
+import { planCorrection, type WorkflowDef } from "@conductor/core"
 import type { Database } from "./database.ts"
 import { applyPatch, initialFeatureState } from "./state.ts"
 import type { CreateFeatureInput } from "./state.ts"
@@ -42,7 +44,25 @@ export interface StoreChange {
   readonly featureId: string
 }
 
+export interface VerifiedCorrection {
+  caller: string
+  requestId: string
+  payloadDigest: string
+  policyDigest: string
+  workflowDigest: string
+  revision: number
+  head: string
+  decision: OwnerDecision
+  roots: readonly string[]
+  publication: readonly { job: string; step: string }[]
+}
+
+type CorrectionResult = { status: "accepted" | "duplicate"; receipt: VerifiedCorrection } |
+  { status: "request_conflict" | "already_corrected" | "unsafe_state" | "stale_revision" }
+
 interface FeatureRow {
+  revision: number
+  workflow_digest: string | null
   id: string
   title: string
   slug: string
@@ -1199,7 +1219,72 @@ export class Store implements RunnerSafetyStore {
     return row?.notes ?? null
   }
 
-  private applyTransitionTx(featureId: string, event: PipelineEvent, transition: Transition): void {
+  correctionIdentity(feature: string) {
+    const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(feature) as FeatureRow | null
+    return row && { feature, project: row.project_dir, createdAt: row.time_created, revision: row.revision,
+      recordedDigest: row.workflow_digest, state: toFeatureState(row) }
+  }
+
+  clarification(feature: string): VerifiedCorrection | null {
+    const row = this.db.query("SELECT receipt FROM feature_clarification WHERE feature_id = ?").get(feature) as { receipt: string } | null
+    return row ? JSON.parse(row.receipt) : null
+  }
+
+  correctionReplay(feature: string, request: Pick<VerifiedCorrection, "caller" | "requestId" | "payloadDigest">): CorrectionResult | null {
+    const prior = this.db.query("SELECT receipt FROM feature_clarification WHERE request_id = ?").get(request.requestId) as { receipt: string } | null
+    if (!prior) return this.clarification(feature) ? { status: "already_corrected" } : null
+    const receipt: VerifiedCorrection = JSON.parse(prior.receipt)
+    return receipt.caller === request.caller && receipt.decision.request.feature === feature && receipt.payloadDigest === request.payloadDigest
+      ? { status: "duplicate", receipt } : { status: "request_conflict" }
+  }
+
+  private hasOpenExecution(feature: string): boolean {
+    return !!this.db.query(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM run r WHERE r.feature_id = ?1 AND (
+        r.status IN ('running','uncertain') OR r.time_finished IS NULL OR r.pending_question IS NOT NULL OR
+        EXISTS (SELECT 1 FROM runner_binding WHERE run_id=r.id AND phase!='concluded') OR
+        EXISTS (SELECT 1 FROM runner_operation WHERE run_id=r.id AND phase NOT IN ('completed','not_sent')) OR
+        EXISTS (SELECT 1 FROM runner_fence WHERE run_id=r.id AND (resolved_at IS NULL OR cleanup_state!='confirmed_terminated')) OR
+        EXISTS (SELECT 1 FROM run_credential WHERE run_id=r.id AND revoked_at IS NULL))) OR
+      EXISTS (SELECT 1 FROM answer_delivery WHERE feature_id=?1 AND status NOT IN ('delivered','cancelled')) OR
+      EXISTS (SELECT 1 FROM recovery_dispatch WHERE feature_id=?1 AND (status='unhandled' OR episode_closed=0)) OR
+      EXISTS (SELECT 1 FROM healing_episode WHERE feature_id=?1 AND status!='closed') OR
+      EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed')`).get(feature)
+  }
+
+  acceptCorrection(workflow: WorkflowDef, verified: VerifiedCorrection): CorrectionResult {
+    const { feature, project, queue } = verified.decision.request
+    const result = this.db.transaction((): CorrectionResult => {
+      const replay = this.correctionReplay(feature, verified)
+      if (replay) return replay
+      const current = this.correctionIdentity(feature)
+      if (!current || current.revision !== verified.revision) return { status: "stale_revision" }
+      if (current.project !== project || (current.recordedDigest !== null && current.recordedDigest !== verified.workflowDigest) ||
+          !this.db.query(`SELECT 1 FROM change_queue_entry WHERE id=? AND feature_id=? AND project_dir=? AND status='running'`).get(queue, feature, project) ||
+          this.hasOpenExecution(feature) || !verified.publication.length || verified.publication.some(({ job, step }) =>
+            this.db.query("SELECT 1 FROM run WHERE feature_id=? AND job_id=? AND step_id=?").get(feature, job, step))) {
+        return { status: "unsafe_state" }
+      }
+      const plan = planCorrection(workflow, current.state, verified.roots)
+      if (!plan) return { status: "unsafe_state" }
+      const now = this.clock.now()
+      for (const table of ["retry_episode", "resource_wait"]) {
+        this.db.run(`UPDATE ${table} SET status='closed', closed_reason='clarified', version=version+1, time_updated=?
+          WHERE feature_id=? AND status IN ('scheduled','waiting')`, [now, feature])
+      }
+      this.db.run(`INSERT INTO feature_clarification (feature_id, request_id, caller, payload_digest, policy_digest, receipt, dispatch_intent, time_created)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [feature, verified.requestId, verified.caller, verified.payloadDigest, verified.policyDigest,
+        JSON.stringify(verified), JSON.stringify(plan.decisions), now])
+      this.db.run("UPDATE feature SET workflow_digest=?, feedback=NULL WHERE id=?", [verified.workflowDigest, feature])
+      this.applyTransitionTx(feature, { kind: "human.clarified", requestId: verified.requestId }, plan)
+      return { status: "accepted", receipt: verified }
+    })()
+    if (result.status === "accepted") this.emit({ kind: "transition", featureId: feature })
+    return result
+  }
+
+  private applyTransitionTx(featureId: string, event: PipelineEvent | { kind: "human.clarified"; requestId: string }, transition: Transition): void {
     const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(featureId) as FeatureRow | null
     if (!row) throw new Error(`conductor: feature ${featureId} not found`)
     const current = toFeatureState(row)

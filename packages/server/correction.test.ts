@@ -4,6 +4,7 @@ import { migrations, runMigrations } from "./src/migrations.ts"
 import { planCorrection } from "@conductor/core"
 import { backoff, commandStep, featureState, humanStep, job, jobRuntime, workflow } from "../core/testing.ts"
 import { applyPatch } from "./src/state.ts"
+import { Store, type VerifiedCorrection } from "./src/store.ts"
 
 const graph = workflow({
   prepare: job([commandStep("init", ["init"])]),
@@ -57,6 +58,52 @@ test("a repeated human gate waits for a new human decision", () => {
   const plan = planCorrection(graph, paused, ["approval"])!
   expect(plan.decisions).toEqual([{ kind: "wait_human", jobId: "approval", stepId: "approve" }])
   expect(applyPatch(paused, plan.patch).status).toBe("waiting_human")
+})
+
+test("the receipt, retry cancellation, intent and transition commit together exactly once", () => {
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const { id, slug, projectDir, title, workflow } = paused
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated)
+      VALUES(?,?,?,?,?,?,'paused',1,1)`, [id, slug, projectDir, title, workflow, JSON.stringify(paused)])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('queue',?,?,7,'running',?,1,1)`, [projectDir, slug, id])
+    db.run(`INSERT INTO resource_wait(id,feature_id,job_id,step_id,reason,first_observed_at,latest_observed_at,deadline_at,time_created,time_updated)
+      VALUES('wait',?,'work','edit','runner_unavailable',1,1,100,1,1)`, [id])
+    const verified: VerifiedCorrection = {
+      requestId: "request", caller: "operator", revision: 0, roots: ["work"], publication: [{ job: "ship", step: "push" }],
+      policyDigest: "policy", payloadDigest: "payload", workflowDigest: "a".repeat(64), head: "b".repeat(40),
+      decision: { owner: "owner", value: null, request: { version: 1, project: projectDir, feature: id, queue: "queue",
+        contract: "contract", reference: "decision", revision: 1, scenarios: [{ path: "spec", requirement: "r", scenario: "s" }] } },
+    }
+    const wait = db.query("SELECT status FROM resource_wait WHERE id='wait'")
+    expect(store.acceptCorrection(graph, { ...verified, revision: 2 }).status).toBe("stale_revision")
+    db.run("UPDATE resource_wait SET status='claimed'")
+    expect(store.acceptCorrection(graph, verified).status).toBe("unsafe_state")
+    db.run("UPDATE resource_wait SET status='waiting'")
+    db.run("CREATE TRIGGER stop_transition BEFORE INSERT ON transition_log BEGIN SELECT RAISE(ABORT,'fault'); END")
+    expect(() => store.acceptCorrection(graph, verified)).toThrow(/fault/)
+    expect(store.clarification(id)).toBeNull()
+    expect(store.getFeature(id)).toEqual(paused)
+    expect(wait.get()).toEqual({ status: "waiting" })
+    db.run("DROP TRIGGER stop_transition")
+    expect(store.acceptCorrection(graph, verified).status).toBe("accepted")
+    expect(wait.get()).toEqual({ status: "closed" })
+    expect(store.getFeature(id)?.status).toBe("running")
+    const reopened = new Store(db)
+    expect(reopened.acceptCorrection(graph, verified)).toEqual({ status: "duplicate", receipt: verified })
+    expect(reopened.acceptCorrection(graph, { ...verified, requestId: "other" }).status).toBe("already_corrected")
+    for (const change of [{ caller: "other" }, { payloadDigest: "different" }]) {
+      expect(reopened.acceptCorrection(graph, { ...verified, ...change }).status).toBe("request_conflict")
+    }
+    expect(db.query("SELECT position,feature_id FROM change_queue_entry").all()).toEqual([{ position: 7, feature_id: id }])
+    expect(db.query("SELECT count(*) AS n FROM transition_log").get()).toEqual({ n: 1 })
+    expect(db.query("SELECT dispatch_intent FROM feature_clarification").get()).toEqual({
+      dispatch_intent: JSON.stringify([{ kind: "execute_step", jobId: "work", stepId: "edit" }]),
+    })
+  } finally { db.close() }
 })
 
 test("reject unsafe restart points, outstanding gates, exhausted attempts and publication", () => {
