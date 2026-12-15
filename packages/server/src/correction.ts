@@ -1,6 +1,6 @@
 import type { FeatureState } from "@conductor/core"
 import { canonical, contentDigest, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
-import type { ActionExecutor } from "./action-host.ts"
+import type { ActionHostExecuteResult } from "./action-host.ts"
 import type { CorrectionProviders, DecisionRequest, Scenario } from "./correction-provider.ts"
 import type { Store } from "./store.ts"
 import type { WorkflowStatus } from "./workflow-registry.ts"
@@ -20,8 +20,25 @@ export interface DeliveryProof {
   stopped: boolean
 }
 
+export interface PublicationRequest {
+  feature: string
+  runId: string
+  verifiedHead: string
+  verifiedRemoteHead: string | null
+  branch: string
+  base: string
+  operation: "push" | "create" | "merge"
+  pr: number | null
+  title?: string
+  body?: string
+  draft?: boolean
+  method?: "merge" | "squash" | "rebase"
+  resolveThreads?: boolean
+  deleteBranch?: boolean
+}
+
 export interface CorrectionEnvironment {
-  publisher?: ActionExecutor
+  publisher?: { publish(request: PublicationRequest): Promise<ActionHostExecuteResult> }
   termination?(target: Attempt): Promise<Termination | null>
   trust: CorrectionTrust
   providers: CorrectionProviders

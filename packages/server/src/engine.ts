@@ -509,7 +509,7 @@ export class Engine {
     }
     if (!corrections || receipt.workflowDigest !== snapshot.workflowDigest || current.recordedDigest !== snapshot.workflowDigest) return stop()
     if (receipt.publication.some(boundary => boundary.job === job && boundary.step === step.id) &&
-        (!corrections.publisher || corrections.publisher === this.deps.actions || step.type !== "action" || activeId)) return stop()
+        (typeof corrections.publisher?.publish !== "function" || step.type !== "action" || activeId)) return stop()
     try {
       const { decision, policyDigest } = receipt
       const loaded = corrections.providers.load(corrections.policyPath, snapshot, policyDigest)

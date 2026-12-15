@@ -33,14 +33,13 @@ export function contentDigest(value: unknown): string {
 }
 
 export function protectedFile(path: string, excluded: readonly string[]): Buffer {
-  if (!isAbsolute(path) || realpathSync(path) !== path || !process.geteuid ||
+  if (!isAbsolute(path) || realpathSync(path) !== path || !process.geteuid || process.geteuid() === 0 ||
       excluded.some(root => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep))) {
     throw new Error("Invalid trusted path")
   }
   for (let part = path; ; part = dirname(part)) {
     const stat = lstatSync(part)
-    const sticky = part !== path && stat.uid === 0 && (stat.mode & 0o1000) !== 0
-    if ((stat.uid !== 0 && stat.uid !== process.geteuid()) || (!sticky && (stat.mode & 0o022) !== 0) ||
+    if (stat.uid !== 0 || (stat.mode & 0o022) !== 0 ||
         (part === path ? !stat.isFile() || stat.nlink !== 1 || stat.size > 1048576 : !stat.isDirectory())) {
       throw new Error("Unprotected trust configuration")
     }
@@ -52,9 +51,13 @@ export function protectedFile(path: string, excluded: readonly string[]): Buffer
 export class CorrectionTrust {
   constructor(private readonly keyFile: string, private readonly excluded: readonly string[]) {}
 
+  read(path: string, excluded: readonly string[] = []): Buffer {
+    return protectedFile(path, [...this.excluded, ...excluded])
+  }
+
   // Reload the administrator's complete key set for each check. Removal revokes a key.
   private check(scope: Scope, data: unknown, proof: Signature): string | null {
-    const config = JSON.parse(protectedFile(this.keyFile, this.excluded).toString("utf8"))
+    const config = JSON.parse(this.read(this.keyFile).toString("utf8"))
     if (config.version !== 1 || !Array.isArray(config.keys)) return null
     const ids = new Set<string>()
     const material = new Set<string>()

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { CorrectionProviders } from "./src/correction-provider.ts"
+import { FixtureTrust } from "./test/correction/fixture-trust.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
@@ -40,11 +41,18 @@ function setup() {
   const file = join(dir, "trust.json")
   return {
     dir,
-    trust: new CorrectionTrust(file, []),
+    trust: new FixtureTrust(dir),
     install: (...keys: unknown[]) => writeFileSync(file, JSON.stringify({ version: 1, keys })),
     excluded: new CorrectionTrust(file, [dir]),
   }
 }
+
+test("the production reader rejects a trust file owned by the daemon account", () => {
+  const { dir, install } = setup()
+  install(key("a", "correct").entry)
+  const file = join(dir, "trust.json")
+  expect(() => new CorrectionTrust(file, []).read(file)).toThrow()
+})
 
 test("scope binds the authenticated operation, target, request, expiry and payload through rotation", () => {
   const { trust, install, excluded } = setup()
@@ -127,7 +135,7 @@ test("the engine repairs a verified failure once in the same delivery and escala
     const commands: string[] = []
     let publications = 0
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, workflow: () => ({ state: "valid", snapshot: flow }),
-      exclusive: (_, work) => work(), publisher: { execute: async () => { publications++; return { ok: true, outputs: {} } } },
+      exclusive: (_, work) => work(), publisher: { publish: async () => { publications++; return { ok: true, outputs: {} } } },
       inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios, clean: true, stopped: true, unpublished: true,
         isolated: true, remote: "absent", head, publication: { reviewedHead: head, archiveMatches: true, remoteHead: null, base: "main", pr: null } }) }
     const signed = (items: typeof scenarios) => {
@@ -264,8 +272,10 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     expect(store.correctionIntent("f")).toHaveLength(1)
     const runId = store.insertRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 })
     const sent: string[] = []
-    env.publisher = { execute: async (_, ctx) => {
-      sent.push(ctx.verifiedHead!)
+    env.publisher = { publish: async ctx => {
+      expect(ctx).toEqual({ feature: "f", runId, verifiedHead: input.candidate, verifiedRemoteHead: null,
+        branch: "local", base: "main", pr: null, operation: "push" })
+      sent.push(ctx.verifiedHead)
       return { ok: true, outputs: {} }
     } }
     const send = () => publishCorrected(store, env, runId, Object.values(snapshot.actionBindings)[0]!, {

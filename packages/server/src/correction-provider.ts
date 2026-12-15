@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { dirname } from "node:path"
 import type { ProcessRunner } from "./ports.ts"
-import { canonical, contentDigest, CorrectionTrust, protectedFile } from "./correction-trust.ts"
+import { canonical, contentDigest, CorrectionTrust } from "./correction-trust.ts"
 import type { WorkflowSnapshot } from "./workflow-registry.ts"
 
 interface Provider { path: string; digest: string; timeoutMs: number }
@@ -65,12 +65,12 @@ export class CorrectionProviders {
 
   private checkProvider(provider: Provider) {
     if (!Number.isSafeInteger(provider.timeoutMs) || provider.timeoutMs < 1 || provider.timeoutMs > 300000 ||
-        hash(protectedFile(provider.path, this.excluded)) !== provider.digest) throw new Error("Unverified provider")
+        hash(this.trust.read(provider.path, this.excluded)) !== provider.digest) throw new Error("Unverified provider")
   }
 
   load(path: string, snapshot: WorkflowSnapshot, pinned?: string): { policy: Policy; digest: string } | null {
     try {
-      const { policy, proof } = JSON.parse(protectedFile(path, this.excluded).toString("utf8")) as {
+      const { policy, proof } = JSON.parse(this.trust.read(path, this.excluded).toString("utf8")) as {
         policy: Policy; proof: import("./correction-trust.ts").Signature
       }
       const digest = contentDigest(policy)

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { ActionRunContext, PipelineEvent } from "@conductor/core"
 import type { ActionHostExecuteResult } from "./action-host.ts"
-import type { CorrectionEnvironment } from "./correction.ts"
+import type { CorrectionEnvironment, PublicationRequest } from "./correction.ts"
 import { canonical, contentDigest } from "./correction-trust.ts"
 import type { Store } from "./store.ts"
 import { actionBindingsForReconciler, type ResolvedActionBinding } from "./workflow-reservation.ts"
@@ -43,6 +43,23 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       if (boundary.operation === "create" && (inputs.head !== state.branch || (inputs.base ?? "main") !== target.base)) return null
       if (boundary.operation === "merge" && (!target.pr || target.pr !== state.pr || Number(inputs.pr) !== target.pr)) return null
     }
+    // The publication service owns its repository. Never send the runner's directory or environment.
+    const request: PublicationRequest = { feature: featureId, runId, verifiedHead: proof.head,
+      verifiedRemoteHead: target.remoteHead, branch: state.branch, base: target.base, pr: target.pr, operation: boundary.operation }
+    if (boundary.operation === "create") {
+      if (typeof inputs.title !== "string" || typeof (inputs.body ?? "") !== "string" || typeof (inputs.draft ?? false) !== "boolean") return null
+      request.title = inputs.title
+      request.body = String(inputs.body ?? "")
+      request.draft = inputs.draft === true
+    }
+    if (boundary.operation === "merge") {
+      const method = inputs.method ?? "squash"
+      if (method !== "squash" && method !== "merge" && method !== "rebase") return null
+      if (typeof (inputs.resolve_threads ?? true) !== "boolean" || typeof (inputs.delete_branch ?? true) !== "boolean") return null
+      request.method = method
+      request.resolveThreads = inputs.resolve_threads !== false
+      request.deleteBranch = inputs.delete_branch !== false
+    }
     const check = async () => canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) === canonical(decision)
     if (!await check()) return null
     const verification = randomUUID()
@@ -60,6 +77,6 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       return { ok: "repair" as const, revision, event: { kind: "publication.failed_check" as const, jobId, stepId, gate,
         reason: `Fix these failed scenarios without changing the approved contract: ${canonical(evidence.failed)}` } }
     }
-    return publisher.execute(binding, { ...ctx, verifiedHead: proof.head, verifiedRemoteHead: target.remoteHead })
+    return publisher.publish(request)
   })
 }

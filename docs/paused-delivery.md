@@ -2,6 +2,16 @@
 
 This interface is disabled by default. The standard daemon does not install a correction environment. The local tests use temporary keys and test providers.
 
+## Activation blocked
+
+The security review of `7fce611` rejected activation. A runner could replace trusted files or control the repository that used publication credentials.
+
+The production reader now rejects a daemon that runs as root. Only root can own the trusted files and their parent directories. The reader rejects group and public write access. Tests use a separate reader for temporary files.
+
+The publication request excludes the working directory, action manifest and process environment. The publisher must use a separate repository and credentials. It must select the remote from trusted configuration and confirm the commit in that repository.
+
+Keep correction disabled until a second review accepts the implementation. Test the publisher, process termination and provider isolation with separate system accounts first.
+
 ## Commands
 
 Read `revision` and `clarificationUsed` from `GET /v1/features/{id}`. Each feature permits one accepted correction. A refusal consumes no allowance. A correction does not renew attempt or review limits.
