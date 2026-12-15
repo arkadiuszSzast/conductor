@@ -30,6 +30,8 @@ After correction, the engine starts each agent in a separate session. It omits t
 
 `gitInspection` compares the checkout path, branch and commit with the trusted target and reads the exact remote branch. The local reader must run in isolation without credentials. The remote reader needs independent read access. An unavailable remote gives no proof of absence. The host must still supply independent evidence of prior publication, isolation, approvals, reviews and archive contents.
 
+The offline integration test uses a temporary checkout, a private mirror and a local destination. It rejects a dirty checkout and an existing branch. When the evidence service fails, the publisher sends nothing. After the service returns, the test verifies one push of the exact commit. The test supplies synthetic approval and archive data. It does not verify a project decision or a live merge.
+
 ## Commands
 
 Read `revision` and `clarificationUsed` from `GET /v1/features/{id}`. Each feature permits one accepted correction. A refusal consumes no allowance. A correction does not renew attempt or review limits.

@@ -8,6 +8,9 @@ import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
 import { correctionLock } from "./src/correction-lock.ts"
+import { gitInspection } from "./src/correction-inspection.ts"
+import { publishFromMirror } from "./src/correction-publisher.ts"
+import type { ProcessRunner } from "./src/ports.ts"
 import { Engine } from "./src/engine.ts"
 import type { SessionClient } from "./src/ports.ts"
 import { realAcpProcessSpawner } from "./src/acp/process.ts"
@@ -475,8 +478,9 @@ test("each service checks the role, local program and request before execution",
   expect(executions).toBe(0)
 })
 
-test("the pinned client routes to separate service processes and refuses a missing or mismatched service", async () => {
-  const { dir, trust, policy, snapshot, save, file } = fixture()
+function processFixture() {
+  const setup = fixture()
+  const { dir, trust, policy, save } = setup
   const script = (name: string, code: string) => {
     const path = join(dir, name + ".ts")
     const bytes = `#!${process.execPath}\n${code}`
@@ -507,6 +511,11 @@ test("the pinned client routes to separate service processes and refuses a missi
   `)
   const providers = new CorrectionProviders(trust, new ProviderClient(trust, realProcessRunner, client), [])
   save(policy)
+  return { ...setup, providers }
+}
+
+test("the pinned client routes to separate service processes and refuses a missing or mismatched service", async () => {
+  const { dir, providers, file, snapshot } = processFixture()
   const loaded = providers.load(file, snapshot)!.policy
   const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
   const request = { version: 1 as const, project: "p", feature: "f", queue: "q", contract: "c".repeat(64),
@@ -521,6 +530,86 @@ test("the pinned client routes to separate service processes and refuses a missi
   rmSync(join(dir, "decision.ts"))
   expect(await providers.resolve(loaded, request, true)).toBeNull()
 })
+
+test("signed correction checks the checkout and separate provider processes before one offline Git push", async () => {
+  const { dir, trust, install, signer, snapshot, providers, file, workflowDigest } = processFixture()
+  const caller = key("correct", "correct")
+  install(signer.entry, caller.entry)
+  const worktree = join(dir, "work")
+  const directory = mkdtempSync(join(dir, "mirror-"))
+  const destination = join(dir, "destination.git")
+  const git = async (...args: string[]) => {
+    const result = await realProcessRunner.exec(["git", ...args], { cwd: dir, exactEnv: true,
+      env: { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1" } })
+    if (result.code !== 0) throw new Error(result.stderr)
+    return result.stdout.trim()
+  }
+  await git("init", "-q", "-b", "local", worktree)
+  await git("-C", worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "candidate")
+  const head = await git("-C", worktree, "rev-parse", "HEAD")
+  await git("clone", "--bare", "--no-local", worktree, directory)
+  await git("-C", directory, "remote", "remove", "origin")
+  await git("init", "--bare", destination)
+  let pushes = 0
+  const offline: ProcessRunner = { async shell() { throw new Error("Unexpected shell") }, async exec(args, options) {
+    if (args[0] !== "git") throw new Error("Unexpected program")
+    const local = args.map(arg => arg === "https://github.com/org/project.git" ? destination :
+      arg === "protocol.https.allow=always" ? "protocol.file.allow=always" : arg)
+    if (args.includes("ls-remote") || args.includes("push")) {
+      if (local[local.indexOf("--") + 1] !== destination) throw new Error("Unexpected destination")
+      if (args.includes("push")) pushes++
+    }
+    return realProcessRunner.exec(local, options)
+  } }
+  const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree })
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  const contract = "c".repeat(64)
+  const target = { repository: "org/project", branch: "local", feature: "f", directory, base: "main", token: "fixture" }
+  const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, exclusive: correctionLock(dir),
+    workflow: () => ({ state: "valid", snapshot }), publisher: { publish: request => publishFromMirror(offline, target, request) },
+    inspect: gitInspection({ ...state, repository: target.repository }, realProcessRunner, offline, async (_, remoteHead) => ({
+      contract, queue: "q", scenarios, reserved: scenarios, stopped: true, isolated: true, unpublished: remoteHead === null,
+      publication: { reviewedHead: head, remoteHead, archiveMatches: true, base: "main", pr: null },
+    })) }
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated,workflow_digest)
+      VALUES('f','local','p','test','test',?,'paused',1,1,?)`, [JSON.stringify(state), workflowDigest])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('q','p','local',7,'running','f',1,1)`)
+    const payload = { revision: 0, head, decision: { version: 1, project: "p", feature: "f", queue: "q", contract,
+      scenarios, reference: "decision", revision: 1 } }
+    const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
+    const submit = () => correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })
+    const dirty = join(worktree, "untracked")
+    writeFileSync(dirty, "work")
+    expect(await submit()).toBe("unsafe_state")
+    rmSync(dirty)
+    await git("-C", destination, "fetch", worktree, "refs/heads/local:refs/heads/local")
+    expect(await submit()).toBe("unsafe_state")
+    await git("-C", destination, "update-ref", "-d", "refs/heads/local", head)
+    expect(await submit()).toBe("accepted")
+    const runId = store.claimRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 },
+      store.correctionIdentity("f")!.revision)!
+    const send = () => publishCorrected(store, env, runId, Object.values(snapshot.actionBindings)[0]!, {
+      featureId: "f", jobId: "work", stepId: "send", inputs: { branch: "local" }, workdir: worktree, capabilities: [],
+    })
+    const service = join(dir, "evidence.ts")
+    const original = readFileSync(service)
+    writeFileSync(service, "process.exit(1)")
+    expect(await send()).toBeNull()
+    expect(pushes).toBe(0)
+    expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([])
+    writeFileSync(service, original)
+    expect((await send())?.ok).toBe(true)
+    expect(await git("-C", destination, "rev-parse", "refs/heads/local")).toBe(head)
+    expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([{ candidate: head }])
+    expect(await send()).toBeNull()
+    expect(pushes).toBe(1)
+  } finally { db.close() }
+}, 15000)
 
 test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
   const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
