@@ -34,6 +34,10 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     const observed = canonical(proof)
     if (boundary.operation === "push") {
       if (inputs.branch !== state.branch || (inputs.remote ?? "origin") !== "origin") return null
+      if (proof.remote === "absent") {
+        if (target.remoteHead !== null || !proof.unpublished || state.pr !== null || target.pr !== null) return null
+      } else if (proof.unpublished || !target.remoteHead || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(target.remoteHead) ||
+          target.pr !== state.pr) return null
     } else {
       if (proof.remote !== "present" || target.remoteHead !== proof.head) return null
       if (boundary.operation === "create" && (inputs.head !== state.branch || (inputs.base ?? "main") !== target.base)) return null
@@ -56,6 +60,6 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       return { ok: "repair" as const, revision, event: { kind: "publication.failed_check" as const, jobId, stepId, gate,
         reason: `Fix these failed scenarios without changing the approved contract: ${canonical(evidence.failed)}` } }
     }
-    return publisher.execute(binding, { ...ctx, verifiedHead: proof.head })
+    return publisher.execute(binding, { ...ctx, verifiedHead: proof.head, verifiedRemoteHead: target.remoteHead })
   })
 }

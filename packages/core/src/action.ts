@@ -538,6 +538,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export interface ActionRunContext {
   /** Only the daemon can supply this value. It is not a workflow input. */
   readonly verifiedHead?: string
+  readonly verifiedRemoteHead?: string | null
   readonly featureId: string
   readonly jobId: string
   readonly stepId: string

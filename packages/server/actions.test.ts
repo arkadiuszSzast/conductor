@@ -169,6 +169,19 @@ describe("git/worktree-remove", () => {
 })
 
 describe("git/push", () => {
+  it("requires the observed remote and refuses a divergent update", async () => {
+    const verifiedHead = "a".repeat(40)
+    for (const old of [null, "b".repeat(40), "c".repeat(40)]) {
+      const process_ = new FakeProcess()
+      const divergent = old?.startsWith("c")
+      process_.handlers = [() => ok(), () => ok(verifiedHead), () => divergent ? fail(1, "diverged") : ok(), () => ok()]
+      const result = await gitPush(ctx({ branch: "feat/x", set_upstream: false }, { verifiedHead, verifiedRemoteHead: old }), deps(process_))
+      const push = process_.argv().find(argv => argv.includes("push"))
+      if (divergent) expect(push).toBeUndefined()
+      else expect(push).toContain(`--force-with-lease=refs/heads/feat/x:${old ?? ""}`)
+      expect(result.status).toBe(divergent ? "failed" : "succeeded")
+    }
+  })
   it("refuses to push a branch that changed after verification", async () => {
     const process_ = new FakeProcess()
     process_.handlers = [() => ok(), () => ok("b".repeat(40))]
@@ -227,6 +240,19 @@ describe("git/push", () => {
 })
 
 describe("github/pr-create", () => {
+  it("checks new and existing requests against the exact repository, branches and commit", async () => {
+    const verifiedHead = "a".repeat(40)
+    const pr = { number: 42, url: "https://github.com/o/r/pull/42", state: "OPEN", headRefOid: verifiedHead,
+      headRefName: "feat/x", baseRefName: "main", isCrossRepository: false }
+    for (const existing of [false, true]) {
+      for (const change of [{}, { headRefOid: "b".repeat(40) }, { isCrossRepository: true }, { baseRefName: "other" }, { state: "CLOSED" }]) {
+        const process_ = new FakeProcess()
+        process_.handlers = [() => existing ? fail(1, "already exists") : ok(pr.url), () => ok(JSON.stringify({ ...pr, ...change }))]
+        const result = await githubPrCreate(ctx({ title: "T", head: "feat/x" }, { verifiedHead }), deps(process_))
+        expect(result.status).toBe(Object.keys(change).length ? "failed" : "succeeded")
+      }
+    }
+  })
   it("creates a PR and parses the number from the printed URL", async () => {
     const process_ = new FakeProcess()
     process_.handlers = [() => ok("https://github.com/o/r/pull/42\n")]

@@ -17,7 +17,19 @@ export const gitPush: ActionHandler = async (ctx, deps) => {
   if (rev.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) {
     return { status: "failed", error: `git rev-parse ${ref} exited ${rev.code}: ${rev.output.slice(-2000)}` }
   }
-  const push = await deps.process.exec(["git", "push", "--", remote, `${sha}:${ref}`], { cwd: ctx.workdir })
+  const options: string[] = []
+  if (ctx.verifiedHead !== undefined) {
+    const old = ctx.verifiedRemoteHead
+    if (old === undefined || (old !== null && (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(old) || old.length !== sha.length))) {
+      return { status: "failed", error: "The remote commit is unknown." }
+    }
+    // The lease checks the remote value but does not enforce a fast-forward.
+    if (old !== null && (await deps.process.exec(["git", "--no-replace-objects", "merge-base", "--is-ancestor", old, sha], { cwd: ctx.workdir })).code !== 0) {
+      return { status: "failed", error: "The candidate does not include the remote commit." }
+    }
+    options.push("--no-follow-tags", "--no-recurse-submodules", `--force-with-lease=${ref}:${old ?? ""}`)
+  }
+  const push = await deps.process.exec(["git", "push", ...options, "--", remote, `${sha}:${ref}`], { cwd: ctx.workdir })
   if (push.code !== 0) {
     return { status: "failed", error: `git push exited ${push.code}: ${push.output.slice(-2000)}` }
   }
