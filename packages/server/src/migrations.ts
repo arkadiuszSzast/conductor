@@ -1081,6 +1081,27 @@ export const migrations: readonly Migration[] = [
       db.run("CREATE INDEX idx_runner_binding_generation ON runner_binding(daemon_generation)")
     },
   },
+  {
+    id: "0029_feature_clarification",
+    up(db) {
+      addColumn(db, "feature", "workflow_digest", "TEXT")
+      addColumn(db, "feature", "revision", "INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)")
+      db.run(`CREATE TRIGGER feature_revision AFTER UPDATE ON feature
+        WHEN NEW.revision = OLD.revision BEGIN
+          UPDATE feature SET revision = OLD.revision + 1 WHERE id = NEW.id;
+        END`)
+      db.run(`CREATE TABLE feature_clarification (
+        feature_id TEXT NOT NULL PRIMARY KEY REFERENCES feature(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL UNIQUE,
+        caller TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        dispatch_intent TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      )`)
+    },
+  },
 ]
 
 function validateMigrations(ordered: readonly Migration[]): void {

@@ -28,6 +28,7 @@ import type {
   RerunTarget,
   Route,
   StepDef,
+  StepPatch,
   Transition,
   WorkflowDef,
 } from "./types.ts"
@@ -172,6 +173,50 @@ function computeRerunClosure(rerunJobIds: readonly string[], workflow: WorkflowD
     }
   }
   return closure
+}
+
+/** The engine supplies trusted restart roots after it proves that execution stopped. */
+export function planCorrection(
+  workflow: WorkflowDef,
+  state: FeatureState,
+  roots: readonly string[],
+): Transition | null {
+  if (state.status !== "paused" || state.pr !== null || state.workflow !== workflow.name ||
+      !roots.length || new Set(roots).size !== roots.length) return null
+  const affected = computeRerunClosure(roots, workflow)
+  const jobs: Record<string, JobPatch> = {}
+  const decisions: Decision[] = []
+  for (const [id, runtime] of Object.entries(state.jobs)) {
+    if (!Object.hasOwn(workflow.jobs, id) || Object.values(runtime.steps).some(s => s.status === "waiting_human")) return null
+    if (!affected.has(id) && (runtime.status !== "succeeded" || runtime.currentStep !== null)) return null
+  }
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    if (!affected.has(id)) {
+      if (state.jobs[id]?.status !== "succeeded") return null
+      continue
+    }
+    const runtime = state.jobs[id]
+    const first = job.steps[0]
+    if (!first || job.needs.some(dep => !affected.has(dep) && state.jobs[dep]?.status !== "succeeded")) return null
+    const start = roots.includes(id)
+    if (start && (job.if !== undefined || job.needs.some(dep => affected.has(dep)))) return null
+    for (const [stepId, count] of Object.entries(runtime?.attempts ?? {})) {
+      const step = findStep(job, stepId)
+      if (!step || !Number.isSafeInteger(count) || count < 0 ||
+          count >= (step.retry.strategy === "backoff" ? step.retry.maxAttempts : DEFAULT_MAX_ATTEMPTS)) return null
+    }
+    // Step patches merge by key. An empty map would retain old gate verdicts.
+    const steps: Record<string, StepPatch> = {}
+    for (const key of Object.keys(runtime?.steps ?? {})) steps[key] = { status: "pending", outputs: {} }
+    if (start) {
+      const human = first.type === "human"
+      steps[first.id] = { status: human ? "waiting_human" : "running", outputs: {} }
+      decisions.push({ kind: human ? "wait_human" : "execute_step", jobId: id, stepId: first.id })
+    }
+    jobs[id] = { status: start ? "running" : "pending", currentStep: start ? first.id : null, outputs: {}, steps }
+  }
+  if (decisions.length !== roots.length) return null
+  return buildTransition(decisions, { status: decisions.some(d => d.kind === "wait_human") ? "waiting_human" : "running", jobs })
 }
 
 function onRerun(
