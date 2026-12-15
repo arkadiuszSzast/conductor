@@ -409,6 +409,12 @@ test("the engine repairs a verified failure once in the same delivery and escala
     expect(commands).toEqual(["edit", "review", "edit", "review"])
     expect(publications).toBe(0)
     expect(store.getFeature("f")?.status).toBe("escalated")
+    expect(engine.recoverableTargets("f")).toEqual([])
+    const exhausted = store.correctionIdentity("f")
+    expect((await engine.recover("f", { notes: "Retry the failed check", all: true })).ok).toBe(false)
+    await engine.reconcile()
+    expect(store.correctionIdentity("f")).toEqual(exhausted)
+    expect(commands).toEqual(["edit", "review", "edit", "review"])
     expect(db.query("SELECT DISTINCT candidate FROM correction_evidence ORDER BY candidate").all()).toEqual([
       { candidate: "b".repeat(40) }, { candidate: "c".repeat(40) },
     ])

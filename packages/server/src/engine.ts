@@ -2041,6 +2041,7 @@ export class Engine {
     const { store } = this.deps
     const state = store.getFeature(featureId)
     if (!state || state.status !== "escalated") return null
+    if (state.clarified) return []
     const snapshot = this.deps.workflows(state.projectDir)
     if (!snapshot) return null
     return this.recoveryCandidates(featureId, state, snapshot).map(({ jobId, stepId }) => ({ jobId, stepId }))
