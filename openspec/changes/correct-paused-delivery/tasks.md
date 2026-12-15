@@ -2,7 +2,7 @@
 
 - [x] [core] Define eligibility, affected jobs and the remaining retry budget. Preserve preparation outputs.
 - [x] [server] Implement scoped request signatures, key registration, rotation and revocation in protected daemon configuration.
-- [ ] [server] Build the three versioned interfaces, signed policy loader and isolated provider calls in `packages/server`.
+- [x] [server] Build the three versioned interfaces, signed policy loader and isolated provider calls in `packages/server`.
 - [x] [server] Record resolved workflow identity at launch. Validate independent launch records for older features.
 - [ ] [review] Obtain a security review of authorization, provider isolation and publication credentials before activation.
 - [x] [db] Plan and test an additive migration for workflow digest, monotonic revision and unique feature and request receipts on temporary data.
@@ -13,7 +13,7 @@
 ## 2. Repeat affected work
 
 - [ ] [runner] Prove attempt termination and credential revocation. Supply the clarification on every later dispatch.
-- [ ] [test] Add a signed sample policy and executable test providers for decisions and evidence under `packages/server/test`.
+- [x] [test] Add a signed sample policy and executable test providers for decisions and evidence under `packages/server/test`.
 - [ ] [test] Test the JSON interfaces with valid results and each refusal case. Include timeouts, malformed output and nonzero exits.
 - [ ] [server] Integrate the independent verifier and validate per-scenario artifacts and clarified values before each publication and merge.
 - [ ] [server] Bind merge to the reviewed SHA. Repeat affected human gates. Preserve exhausted limits and escalate once.

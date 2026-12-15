@@ -1,0 +1,128 @@
+import { createHash } from "node:crypto"
+import { dirname } from "node:path"
+import type { ProcessRunner } from "./ports.ts"
+import { canonical, contentDigest, CorrectionTrust, protectedFile } from "./correction-trust.ts"
+import type { WorkflowSnapshot } from "./workflow-registry.ts"
+
+interface Provider { path: string; digest: string; timeoutMs: number }
+interface Policy {
+  version: 1
+  project: string
+  workflowDigest: string
+  restart: string[]
+  approvals: { owner: true; votes: string[] }
+  boundaries: { job: string; step: string; operation: "push" | "merge" | "create" }[]
+  decision: Provider
+  evidence: Provider
+}
+export interface Scenario { path: string; requirement: string; scenario: string }
+export interface DecisionRequest {
+  version: 1
+  project: string
+  feature: string
+  queue: string
+  contract: string
+  scenarios: Scenario[]
+  reference: string
+  revision: number
+}
+export interface Decision {
+  request: DecisionRequest
+  owner: string
+  value: string | null
+}
+export interface EvidenceRequest {
+  version: 1
+  runId: string
+  candidate: string
+  decision: Decision
+  scenarios: Scenario[]
+}
+
+const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex")
+const unique = (values: string[]) => Array.isArray(values) && values.length > 0 && values.every(text) && new Set(values).size === values.length
+const actions = { push: "git/push", merge: "github/pr-merge", create: "github/pr-create" }
+
+function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
+  const expected = Object.values(snapshot.actionBindings).flatMap(binding => {
+    const operation = Object.entries(actions).find(([, name]) => name === binding.manifest.name)?.[0]
+    return operation ? [canonical({ job: binding.jobId, step: binding.stepId, operation })] : []
+  })
+  return expected.length > 0 && Array.isArray(policy.boundaries) &&
+    canonical(expected.sort()) === canonical(policy.boundaries.map(canonical).sort())
+}
+
+export class CorrectionProviders {
+  constructor(private readonly trust: CorrectionTrust, private readonly process: ProcessRunner,
+    private readonly excluded: readonly string[]) {}
+
+  private checkProvider(provider: Provider) {
+    if (!Number.isSafeInteger(provider.timeoutMs) || provider.timeoutMs < 1 || provider.timeoutMs > 300000 ||
+        hash(protectedFile(provider.path, this.excluded)) !== provider.digest) throw new Error("Unverified provider")
+  }
+
+  load(path: string, snapshot: WorkflowSnapshot, pinned?: string): { policy: Policy; digest: string } | null {
+    try {
+      const { policy, proof } = JSON.parse(protectedFile(path, this.excluded).toString("utf8")) as {
+        policy: Policy; proof: import("./correction-trust.ts").Signature
+      }
+      const digest = contentDigest(policy)
+      if (policy.version !== 1 || policy.project !== snapshot.projectDir || !snapshot.workflowDigest ||
+          policy.workflowDigest !== snapshot.workflowDigest || (pinned !== undefined && pinned !== digest) ||
+          !this.trust.verifyDocument("policy", policy.project, policy, proof) || !unique(policy.restart) ||
+          !policy.restart.every(id => Object.hasOwn(snapshot.workflow.jobs, id)) || policy.approvals.owner !== true ||
+          !unique(policy.approvals.votes) || !covered(policy, snapshot) || policy.decision.path === policy.evidence.path) return null
+      this.checkProvider(policy.decision)
+      this.checkProvider(policy.evidence)
+      return { policy, digest }
+    } catch { return null }
+  }
+
+  private async invoke(provider: Provider, request: DecisionRequest | EvidenceRequest) {
+    this.checkProvider(provider)
+    const stdin = canonical(request)
+    if (Buffer.byteLength(stdin) > 1024 * 1024) return null
+    const result = await this.process.exec([provider.path], { cwd: dirname(provider.path), exactEnv: true,
+      env: { LANG: "C" }, stdin, timeoutMs: provider.timeoutMs })
+    // A clipped response can end in valid JSON. Refuse the capture limit itself.
+    if (result.code !== 0 || Buffer.byteLength(result.stdout) >= 256 * 1024 || result.stdout.includes("\ufffd")) return null
+    return JSON.parse(result.stdout)
+  }
+
+  async resolve(policy: Policy, request: DecisionRequest, reserved: boolean): Promise<Decision | null> {
+    try {
+      if (request.project !== policy.project || !unique(request.scenarios.map(canonical))) return null
+      const response = await this.invoke(policy.decision, request)
+      if (response.version !== 1 || canonical(request) !== canonical(response.request) || response.accepted !== true ||
+          response.human !== true || !text(response.owner) || canonical(response.votes) !== canonical(policy.approvals.votes) ||
+          (reserved ? !text(response.value) : response.value !== null)) return null
+      return { request, owner: response.owner, value: response.value }
+    } catch { return null }
+  }
+
+  async verify(policy: Policy, request: EvidenceRequest): Promise<string[] | null> {
+    try {
+      const { feature, contract, revision, scenarios, project } = request.decision.request
+      if (project !== policy.project || !text(request.runId) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.candidate) ||
+          !unique(request.scenarios.map(canonical))) return null
+      const remaining = new Set(request.scenarios.map(canonical))
+      const clarified = new Set(scenarios.map(canonical))
+      if (!clarified.size || [...clarified].some(id => !remaining.has(id))) return null
+      const result = await this.invoke(policy.evidence, request)
+      if (result.version !== 1 || !Array.isArray(result.results)) return null
+      const records: string[] = []
+      for (const row of result.results) {
+        const id = canonical(row.scenario)
+        if (!remaining.delete(id) || row.feature !== feature || row.contract !== contract || row.revision !== revision ||
+            row.candidate !== request.candidate || row.runId !== request.runId || !text(row.assertion) || row.outcome !== "pass" ||
+            (clarified.has(id) && row.value !== request.decision.value) || !text(row.artifact)) return null
+        const { artifact, ...record } = row
+        const bytes = Buffer.from(artifact, "base64")
+        if (!bytes.length || bytes.toString("base64") !== artifact || hash(bytes) !== row.digest) return null
+        records.push(canonical(record))
+      }
+      return remaining.size ? null : records
+    } catch { return null }
+  }
+}

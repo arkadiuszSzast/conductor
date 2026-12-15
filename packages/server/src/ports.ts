@@ -38,6 +38,7 @@ export interface ProcessExecResult {
 }
 
 export interface ProcessExecOptions {
+  readonly exactEnv?: boolean
   readonly cwd: string
   readonly timeoutMs?: number
   readonly signal?: AbortSignal

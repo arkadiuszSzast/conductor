@@ -1,6 +1,10 @@
 import { afterEach, expect, test } from "bun:test"
-import { generateKeyPairSync, sign } from "node:crypto"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createHash, generateKeyPairSync, sign } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { CorrectionProviders } from "./src/correction-provider.ts"
+import { realProcessRunner } from "./src/process.ts"
+import { actionStep, job, workflow } from "../core/testing.ts"
+import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { canonical, contentDigest, CorrectionTrust, verifyWorkflow } from "./src/correction-trust.ts"
@@ -27,6 +31,7 @@ function setup() {
   dirs.push(dir)
   const file = join(dir, "trust.json")
   return {
+    dir,
     trust: new CorrectionTrust(file, []),
     install: (...keys: unknown[]) => writeFileSync(file, JSON.stringify({ version: 1, keys })),
     excluded: new CorrectionTrust(file, [dir]),
@@ -60,6 +65,58 @@ test("scope binds the authenticated operation, target, request, expiry and paylo
   expect(trust.authorize(request, next.proof(message), 10000, "operator")).not.toBeNull()
   install(first.entry, { ...first.entry, id: "other", operation: "policy" })
   expect(check()).toBeNull()
+})
+
+test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
+  const { dir, trust, install } = setup()
+  const signer = key("admin", "policy")
+  install(signer.entry)
+  function program(name: string) {
+    const path = join(dir, name)
+    const code = `#!${process.execPath}\n` + readFileSync(join(import.meta.dir, "test/correction", name), "utf8")
+    writeFileSync(path, code, { mode: 0o700 })
+    return { path, digest: createHash("sha256").update(code).digest("hex"), timeoutMs: 500 }
+  }
+  const workflowDigest = "a".repeat(64)
+  const step = actionStep("send", "git/push@v1")
+  const snapshot: WorkflowSnapshot = { projectDir: "p", workflowDigest, source: "test", warnings: [], loadedAt: 1,
+    workflow: workflow({ work: job([step]) }, {}), actionBindings: { send: {
+      jobId: "work", stepId: "send", uses: step.uses, digest: "b".repeat(64), sourcePath: "manifest",
+      manifest: { name: "git/push", version: "1.0.0", inputs: {}, outputs: {}, capabilities: [],
+        run: { kind: "process", command: ["push"] } },
+    } } }
+  const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
+    boundaries: [{ job: "work", step: "send", operation: "push" }], decision: program("decision.js"), evidence: program("evidence.js") }
+  const file = join(dir, "policy.json")
+  const providers = new CorrectionProviders(trust, realProcessRunner, [])
+  const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
+  expect(providers.load(file, snapshot)).toBeNull()
+  save({ ...policy, boundaries: [] })
+  expect(providers.load(file, snapshot)).toBeNull()
+  save(policy, signer.proof({ ...policy, version: 2 }))
+  expect(providers.load(file, snapshot)).toBeNull()
+  save(policy)
+  const loaded = providers.load(file, snapshot)!
+  expect(loaded.digest).toBe(contentDigest(policy))
+  expect(providers.load(file, snapshot, "different")).toBeNull()
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  const request = { version: 1 as const, project: "p", feature: "f", queue: "q", contract: "c".repeat(64),
+    scenarios, reference: "ok", revision: 1 }
+  const decision = await providers.resolve(loaded.policy, request, true)
+  expect(decision?.value).toBe("approved")
+  expect(await providers.resolve(loaded.policy, request, false)).toBeNull()
+  for (const reference of ["timeout", "malformed", "error", "revoked", "machine", "old", "version"]) {
+    expect(await providers.resolve(loaded.policy, { ...request, reference }, true)).toBeNull()
+  }
+  const input = { version: 1 as const, runId: "fresh", candidate: "a".repeat(40), decision: decision!,
+    scenarios: [...scenarios, { ...scenarios[0]!, scenario: "finished" }] }
+  expect(await providers.verify(loaded.policy, input)).toHaveLength(2)
+  for (const runId of ["missing", "duplicate", "stale", "artifact", "corrupt", "wrong", "failed", "replay"]) {
+    expect(await providers.verify(loaded.policy, { ...input, runId })).toBeNull()
+  }
+  writeFileSync(policy.evidence.path, "changed")
+  expect(await providers.verify(loaded.policy, input)).toBeNull()
+  expect(providers.load(file, snapshot)).toBeNull()
 })
 
 test("only independent launch evidence can fill a missing identity; it cannot override a recorded one", () => {

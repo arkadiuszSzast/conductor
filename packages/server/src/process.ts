@@ -51,7 +51,7 @@ function run(
       cwd: options.cwd,
       detached: process.platform !== "win32",
       stdio: [options.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-      env: options.env !== undefined ? { ...process.env, ...options.env } : process.env,
+      env: options.exactEnv ? { ...options.env } : options.env !== undefined ? { ...process.env, ...options.env } : process.env,
     })
     if (options.stdin !== undefined && child.stdin) {
       // The child may close stdin early (e.g. it exits before reading all
