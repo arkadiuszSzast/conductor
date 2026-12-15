@@ -531,14 +531,15 @@ export class Engine {
     if (this.preparingTargets.has(key)) return
     this.preparingTargets.add(key)
     try {
-      if (this.deps.store.clarification(featureId) && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
-      await this.executeAgentGuarded(featureId, snapshot, jobId, step)
+      const revision = this.deps.store.clarification(featureId) ? this.deps.store.correctionIdentity(featureId)!.revision : undefined
+      if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
+      await this.executeAgentGuarded(featureId, snapshot, jobId, step, revision)
     } finally {
       this.preparingTargets.delete(key)
     }
   }
 
-  private async executeAgentGuarded(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: AgentStep): Promise<void> {
+  private async executeAgentGuarded(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: AgentStep, revision?: number): Promise<void> {
     const { store, sessions, log } = this.deps
     const state = store.getFeature(featureId)
     if (!state) return
@@ -680,7 +681,7 @@ export class Engine {
     // reconcile race a live daemon can hit — a concurrent reconcile pass
     // would otherwise see no run for this step while session setup below
     // is still in flight and re-dispatch it.
-    const runId = store.insertRun({
+    const runId = store.claimRun({
       featureId,
       jobId,
       stepId: step.id,
@@ -693,7 +694,11 @@ export class Engine {
         ...(route.transport === "acp" ? { profileId: route.profileId, configDigest: acpConfigDigest(route.profile) } : {}),
         ...(route.transport === "opencode" ? { profileId: route.profileId, configDigest: opencodeConfigDigest(route.profile) } : {}),
       },
-    })
+    }, revision ?? null)
+    if (!runId) {
+      if (reservationId) await (route.transport === "acp" ? this.deps.releaseAcpReservation : this.deps.releaseOpencodeReservation)?.(reservationId)
+      return
+    }
 
     if (route.transport === "acp" || route.transport === "opencode") {
       await this.executeAgentManaged(route.transport, featureId, jobId, step, role, runId, attempt, directory, rendered.text + fixEvidence, reservationId!)
@@ -1090,7 +1095,8 @@ export class Engine {
 
   private async executeCommand(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: CommandStep): Promise<void> {
     const { store, process } = this.deps
-    if (store.clarification(featureId) && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
+    const revision = store.clarification(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
+    if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
     const state = store.getFeature(featureId)
     if (!state) return
     const attempt = (state.jobs[jobId]?.attempts[step.id] ?? 0) + 1
@@ -1098,13 +1104,14 @@ export class Engine {
     const context = buildEvalContext(snapshot.workflow, state, jobId, feedback)
     const cwd = step.cwd !== undefined ? renderTemplate(step.cwd, context).text : (state.worktree ?? state.projectDir)
 
-    const runId = store.insertRun({
+    const runId = store.claimRun({
       featureId,
       jobId,
       stepId: step.id,
       stepType: "command",
       attempt,
-    })
+    }, revision ?? null)
+    if (!runId) return
 
     const controller = new AbortController()
     this.commandRuns.set(runId, { featureId, controller })
@@ -1170,7 +1177,8 @@ export class Engine {
 
   private async executeAction(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: ActionStep): Promise<void> {
     const { store } = this.deps
-    if (store.clarification(featureId) && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
+    const revision = store.clarification(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
+    if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
     const state = store.getFeature(featureId)
     if (!state) return
     const attempt = (state.jobs[jobId]?.attempts[step.id] ?? 0) + 1
@@ -1182,10 +1190,11 @@ export class Engine {
       return
     }
 
-    const runId = store.insertRun({
+    const runId = store.claimRun({
       featureId, jobId, stepId: step.id, stepType: "action", attempt,
       metadata: { uses: step.uses, version: binding.manifest.version, digest: binding.digest },
-    })
+    }, revision ?? null)
+    if (!runId) return
 
     const coerced = this.renderActionInputs(snapshot, state, jobId, step, binding.manifest)
     if (!coerced.ok) {

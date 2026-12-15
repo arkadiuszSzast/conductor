@@ -188,6 +188,14 @@ test("the receipt, retry cancellation, intent and transition commit together exa
     }
     expect(db.query("SELECT position,feature_id FROM change_queue_entry").all()).toEqual([{ position: 7, feature_id: id }])
     expect(db.query("SELECT count(*) AS n FROM transition_log").get()).toEqual({ n: 1 })
+    const target = { featureId: id, jobId: "work", stepId: "edit", attempt: 2, stepType: "agent" as const }
+    const revision = reopened.correctionIdentity(id)!.revision
+    expect(store.claimRun(target, null)).toBeNull()
+    expect(store.claimRun(target, revision - 1)).toBeNull()
+    expect(store.claimRun({ ...target, stepId: "obsolete" }, revision)).toBeNull()
+    expect(store.claimRun(target, revision)).toBeTruthy()
+    expect(reopened.claimRun(target, revision)).toBeNull()
+    expect(reopened.listRuns(id)).toHaveLength(1)
     expect(db.query("SELECT dispatch_intent FROM feature_clarification").get()).toEqual({
       dispatch_intent: JSON.stringify([{ kind: "execute_step", jobId: "work", stepId: "edit" }]),
     })

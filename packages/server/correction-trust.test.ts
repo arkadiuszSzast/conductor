@@ -514,7 +514,8 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     expect(store.correctionIdentity("f")?.recordedDigest).toBe(workflowDigest)
     expect(store.getTransitions("f")).toHaveLength(1)
     expect(store.correctionIntent("f")).toHaveLength(1)
-    const runId = store.insertRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 })
+    const runId = store.claimRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 },
+      store.correctionIdentity("f")!.revision)!
     const sent: string[] = []
     env.publisher = { publish: async ctx => {
       expect(ctx).toEqual({ feature: "f", runId, verifiedHead: input.candidate, verifiedRemoteHead: null,

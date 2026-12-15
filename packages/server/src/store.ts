@@ -1883,7 +1883,13 @@ export class Store implements RunnerSafetyStore {
     ).changes > 0
   }
 
-  insertRun(input: {
+  insertRun(input: Parameters<Store["claimRun"]>[0]): string {
+    const id = this.claimRun(input, null)
+    if (!id) throw new Error("A corrected delivery requires a verified revision.")
+    return id
+  }
+
+  claimRun(input: {
     featureId: string
     jobId: string
     stepId: string
@@ -1892,9 +1898,20 @@ export class Store implements RunnerSafetyStore {
     sessionId?: string
     metadata?: RunActionMetadata
     binding?: Omit<Parameters<Store["bindRunnerTransport"]>[0], "runId">
-  }): string {
+  }, revision: number | null): string | null {
     const id = randomUUID()
-    this.db.transaction(() => {
+    const claim = this.db.transaction(() => {
+      // A routine dispatch can race acceptance of a correction on another connection.
+      if (revision === null) {
+        if (this.getFeature(input.featureId)?.clarified) return false
+      } else {
+        const current = this.correctionIdentity(input.featureId)
+        const job = current?.state.jobs[input.jobId]
+        if (!current?.state.clarified || current.revision !== revision || !["running", "waiting_human"].includes(current.state.status) ||
+            job?.status !== "running" || job.currentStep !== input.stepId || job.steps[input.stepId]?.status !== "running" ||
+            this.getActiveRunForStep(input.featureId, input.jobId, input.stepId) ||
+            this.hasUnresolvedRunnerFence(input.featureId, input.jobId, input.stepId)) return false
+      }
       // Snapshot the feature's CURRENT cumulative `paused_ms` at
       // dispatch time — the streak-anchor baseline a first attempt's
       // pause accounting needs (see `pausedMsAtDispatch`'s doc comment).
@@ -1903,7 +1920,7 @@ export class Store implements RunnerSafetyStore {
       // durable, never a value that could race a concurrent pause/resume.
       const feature = this.db.query("SELECT paused_ms FROM feature WHERE id = ?").get(input.featureId) as { paused_ms: number } | null
       const now = this.clock.now()
-      const recoverNotes = this.getRecoverNotesForTarget(input.featureId, input.jobId, input.stepId)
+      const recoverNotes = typeof revision === "number" ? null : this.getRecoverNotesForTarget(input.featureId, input.jobId, input.stepId)
       this.db.run(
         `INSERT INTO run (id, feature_id, job_id, step_id, step_type, attempt, session_id, metadata, paused_ms_at_dispatch, time_started, time_last_activity, recover_notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1927,7 +1944,9 @@ export class Store implements RunnerSafetyStore {
         "UPDATE recovery_dispatch SET notes_consumed = 1 WHERE feature_id = ? AND job_id = ? AND step_id = ? AND episode_closed = 0",
         [input.featureId, input.jobId, input.stepId],
       )
-    })()
+      return true
+    })
+    if (!claim.immediate()) return null
     this.emit({ kind: "run", featureId: input.featureId })
     return id
   }
