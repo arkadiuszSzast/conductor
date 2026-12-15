@@ -27,9 +27,10 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     const proof = await env.inspect(state)
     const target = proof?.publication
     if (!proof || !target || !state.branch || proof.clean !== true || proof.isolated !== true || proof.stopped !== true ||
-        proof.remote === "unknown" || target.archiveMatches !== true || target.reviewedHead !== proof.head ||
+        !["present", "absent"].includes(proof.remote) || target.archiveMatches !== true || target.reviewedHead !== proof.head ||
         proof.contract !== decision.request.contract || proof.queue !== decision.request.queue ||
         contentDigest(proof.scenarios) !== receipt.scenarioDigest) return null
+    const observed = canonical(proof)
     if (boundary.operation === "push") {
       if (inputs.branch !== state.branch || (inputs.remote ?? "origin") !== "origin") return null
     } else {
@@ -45,7 +46,7 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     if (!records || !await check()) return null
     const latest = await env.inspect(state)
     const registered = env.workflow(project)
-    if (!latest || canonical(latest) !== canonical(proof) || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
+    if (!latest || canonical(latest) !== observed || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
         !env.providers.load(env.policyPath, registered.snapshot, policyDigest) ||
         !store.recordPublicationEvidence(featureId, revision, runId, verification, proof.head, records)) return null
     return publisher.execute(binding, { ...ctx, verifiedHead: proof.head })

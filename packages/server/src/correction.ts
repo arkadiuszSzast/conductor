@@ -129,6 +129,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
       const proof = await env.inspect(current.state)
       if (!proof || proof.clean !== true || proof.unpublished !== true || proof.isolated !== true || proof.stopped !== true ||
           proof.remote !== "absent" || proof.head !== payload.head) return "unsafe_state"
+      const observed = canonical(proof)
       if (!verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
       const d = payload.decision
       if (proof.queue !== d.queue || proof.contract !== d.contract) return "decision_unverified"
@@ -139,6 +140,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
       if (count && count !== d.scenarios.length) return "scope_revision_required"
       const decision = await env.providers.resolve(policy, d, count > 0)
       if (!decision) return "decision_unverified"
+      if (canonical(await env.inspect(current.state)) !== observed) return "unsafe_state"
       const latest = env.workflow(project)
       if (latest.state !== "valid" || latest.snapshot !== snapshot || !env.providers.load(env.policyPath, snapshot, digest) ||
           !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"

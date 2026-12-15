@@ -151,6 +151,14 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     local.remote = "absent"
     expect(await submit("a", { ...request, scenarios: input.scenarios })).toBe("scope_revision_required")
     expect(await submit("a", { ...request, reference: "revoked" })).toBe("decision_unverified")
+    let reads = 0
+    env.inspect = async () => {
+      if (++reads === 2) local.remote = "present"
+      return local
+    }
+    expect(await submit("a")).toBe("unsafe_state")
+    local.remote = "absent"
+    env.inspect = async () => local
     expect(store.getFeature("f")).toEqual(state)
     const other = new Database(path)
     try {
@@ -183,6 +191,14 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     install(caller.entry)
     expect(await send()).toBeNull()
     install(signer.entry, caller.entry, witness.entry)
+    reads = 0
+    env.inspect = async () => {
+      if (++reads === 2) local.head = "c".repeat(40)
+      return local
+    }
+    expect(await send()).toBeNull()
+    local.head = input.candidate
+    env.inspect = async () => local
     expect(sent).toEqual([])
     expect((await send())?.ok).toBe(true)
     expect(await send()).toBeNull()
