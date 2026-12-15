@@ -5,6 +5,7 @@ import { CorrectionProviders } from "./src/correction-provider.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
+import { Engine } from "./src/engine.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
@@ -84,11 +85,11 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     return { path, digest: createHash("sha256").update(code).digest("hex"), timeoutMs: 500 }
   }
   const workflowDigest = "a".repeat(64)
-  const step = actionStep("send", "git/push@v1")
+  const step = actionStep("send", "git/push@v1", { with: { branch: "local" } })
   const snapshot: WorkflowSnapshot = { projectDir: "p", workflowDigest, source: "test", warnings: [], loadedAt: 1,
     workflow: workflow({ work: job([step]) }, {}), actionBindings: { [JSON.stringify(["work", "send"])]: {
       jobId: "work", stepId: "send", uses: step.uses, digest: "b".repeat(64), sourcePath: "manifest",
-      manifest: { name: "git/push", version: "1.0.0", inputs: {}, outputs: {}, capabilities: [],
+        manifest: { name: "git/push", version: "1.0.0", inputs: { branch: { type: "string", presence: "required" } }, outputs: {}, capabilities: [],
         run: { kind: "inprocess", handler: "git/push" } },
     } } }
   const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
@@ -124,10 +125,11 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   const caller = key("operator", "correct")
   const witness = key("audit", "launch")
   install(signer.entry, caller.entry, witness.entry)
-  const db = new Database(":memory:")
+  const path = join(dir, "restart.db")
+  let db = new Database(path)
   try {
     runMigrations(db)
-    const store = new Store(db)
+    let store = new Store(db)
     const state = featureState({ work: jobRuntime() }, { id: "f", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
     db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated)
       VALUES('f','local','p','test','test',?,'paused',1,1)`, [JSON.stringify(state)])
@@ -137,10 +139,10 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
       clean: true, stopped: true, unpublished: true, isolated: true, remote: "absent", head: input.candidate }
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1,
       workflow: () => ({ state: "valid", snapshot }), inspect: async () => local, exclusive: (_, work) => work() }
-    const submit = (id: string, d = request) => {
+    const submit = (id: string, d = request, connection = store) => {
       const payload = { decision: d, head: input.candidate, revision: 0 }
       const proof = caller.proof({ feature: "f", requestId: id, expiresAt: 100, payloadDigest: contentDigest(payload) })
-      return correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: id })
+      return correct(connection, env, "f", { payload, proof, expiresAt: 100, requestId: id })
     }
     expect(await submit("a")).toBe("workflow_unverified")
     local.launch = witness.proof({ version: 1, feature: "f", createdAt: 1, workflowDigest })
@@ -150,13 +152,20 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     expect(await submit("a", { ...request, scenarios: input.scenarios })).toBe("scope_revision_required")
     expect(await submit("a", { ...request, reference: "revoked" })).toBe("decision_unverified")
     expect(store.getFeature("f")).toEqual(state)
-    const results = await Promise.all([submit("a"), submit("b")])
-    expect(results.sort()).toEqual(["accepted", "already_corrected"])
+    const other = new Database(path)
+    try {
+      const results = await Promise.all([submit("a"), submit("b", request, new Store(other))])
+      expect(results.sort()).toEqual(["accepted", "already_corrected"])
+    } finally { other.close() }
+    db.close()
+    db = new Database(path)
+    store = new Store(db)
     const winner = store.clarification("f")!.requestId
     expect(await submit(winner)).toBe("duplicate")
     expect(await submit(winner, { ...request, revision: 2 })).toBe("request_conflict")
     expect(store.correctionIdentity("f")?.recordedDigest).toBe(workflowDigest)
     expect(store.getTransitions("f")).toHaveLength(1)
+    expect(store.correctionIntent("f")).toHaveLength(1)
     const runId = store.insertRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 })
     const sent: string[] = []
     env.publisher = { execute: async (_, ctx) => {
@@ -179,6 +188,22 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     expect(await send()).toBeNull()
     expect(sent).toEqual([input.candidate])
     expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([{ candidate: input.candidate }])
+    db.close()
+    db = new Database(path)
+    store = new Store(db)
+    const engine = new Engine({ store, corrections: env, workflows: () => snapshot, clock: { now: Date.now },
+      log: { log: () => {} }, process: realProcessRunner,
+      actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
+        status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    await engine.reconcile()
+    await engine.reconcile()
+    expect(store.getFeature("f")?.status).toBe("escalated")
+    await engine.resume("f")
+    await engine.reconcile()
+    expect(store.getFeature("f")?.status).toBe("escalated")
+    expect(store.listRuns("f")).toHaveLength(1)
+    expect(sent).toEqual([input.candidate])
   } finally { db.close() }
   writeFileSync(policy.evidence.path, "changed")
   expect(await providers.verify(loaded.policy, input)).toBeNull()
