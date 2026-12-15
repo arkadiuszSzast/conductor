@@ -533,6 +533,22 @@ describe("uncertainty recovery barriers", () => {
 })
 
 describe("2.4: concurrent reconcile dispatch claims once", () => {
+  it("discards a pre-correction reservation even when the same step is running again", async () => {
+    let finish!: (value: PrepareResult) => void
+    acpSessions.prepare = async () => new Promise(resolve => { finish = resolve })
+    const released: string[] = []
+    const engine = makeEngine(singleAgentWorkflow, { releaseAcpReservation: async id => { released.push(id) } })
+    const starting = startedFeature(engine)
+    while (!finish) await Promise.resolve()
+    const feature = store.listFeatures({ activeOnly: true })[0]!
+    connection.db.run(`INSERT INTO feature_clarification(feature_id, request_id, caller, payload_digest, policy_digest, receipt, dispatch_intent, time_created)
+      VALUES(?, 'test', 'operator', 'digest', 'policy', '{}', '[]', 1)`, [feature.id])
+    finish(acpSessions.prepareResult)
+    await starting
+    expect(released).toEqual(["res-1"])
+    expect(store.listRuns(feature.id)).toHaveLength(0)
+    expect(acpSessions.prompts).toHaveLength(0)
+  })
   it("prepares before insertion and releases a reservation invalidated by pause", async () => {
     let finish!: (value: PrepareResult) => void
     acpSessions.prepare = async input => {

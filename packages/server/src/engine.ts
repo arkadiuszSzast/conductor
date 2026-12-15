@@ -84,6 +84,7 @@ import { NoLiveRunnerError } from "./runner-transport.ts"
 import type { WorkflowResolver, WorkflowSnapshot } from "./workflow-registry.ts"
 import { RunnerOperationError, type Clock, type Logger, type ProcessRunner, type ProviderTurnError, type SessionClient } from "./ports.ts"
 import type { ActionExecutor } from "./action-host.ts"
+import { contentDigest } from "./correction-trust.ts"
 import { publishCorrected } from "./correction-publication.ts"
 import { actionBindingsForReconciler } from "./workflow-reservation.ts"
 import type { ResolvedActionBinding } from "./workflow-reservation.ts"
@@ -514,7 +515,8 @@ export class Engine {
       const loaded = corrections.providers.load(corrections.policyPath, snapshot, policyDigest)
       if (!loaded) return stop()
       const proof = await corrections.inspect(current.state)
-      if (!proof?.isolated || proof.queue !== decision.request.queue || proof.contract !== decision.request.contract) return stop()
+      if (proof?.isolated !== true || proof.queue !== decision.request.queue || proof.contract !== decision.request.contract ||
+          contentDigest(proof.scenarios) !== receipt.scenarioDigest) return stop()
       const verified = await corrections.providers.resolve(loaded.policy, decision.request, decision.value !== null)
       const latest = corrections.workflow(current.project)
       if (!verified || verified.owner !== decision.owner || verified.value !== decision.value || latest.state !== "valid" ||
@@ -638,9 +640,19 @@ export class Engine {
         await this.dispatch(featureId, { kind: "step.failed", jobId, stepId: step.id, reason: `${label} requires a session client and reservation release hook before preparation` })
         return
       }
+      const preparedRevision = store.correctionIdentity(featureId)?.revision
       const prepared = await client.prepare?.({ projectDir: state.projectDir, directory, agent: role.agent,
         ...(selection.model !== undefined ? { model: selection.model } : {}),
         ...(selection.variant !== undefined ? { variant: selection.variant } : {}) })
+      // A pause and correction can return to this same step with a different prompt.
+      if (clarification || store.clarification(featureId)) {
+        if (!clarification || preparedRevision !== store.correctionIdentity(featureId)?.revision ||
+            !await this.checkCorrection(featureId, snapshot, jobId, step) ||
+            preparedRevision !== store.correctionIdentity(featureId)?.revision) {
+          if (prepared?.ok) await release(prepared.reservationId)
+          return
+        }
+      }
       if (!prepared?.ok) {
         if (prepared?.reason === "unavailable") {
           const now = this.deps.clock.now()
