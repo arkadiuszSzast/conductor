@@ -7,6 +7,7 @@ const results = scenarios.map(scenario => {
     value: decision.value, artifact: bytes.toString("base64"), digest: createHash("sha256").update(bytes).digest("hex") }
 })
 if (decision.request.reference === "missing-behavior") results[0].outcome = "fail"
+if (decision.request.reference === "repair-once" && candidate === "a".repeat(40)) results[0].outcome = "fail"
 switch (runId) {
   case "timeout": await Bun.sleep(2000); break
   case "malformed": console.log("{"); process.exit(0)

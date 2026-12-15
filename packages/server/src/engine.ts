@@ -1979,6 +1979,17 @@ export class Engine {
     const snapshot = this.deps.workflows(state.projectDir)
     if (!snapshot) return `no valid workflow for "${state.projectDir}"`
 
+    if (state.clarified) {
+      const revision = store.correctionIdentity(featureId)?.revision
+      for (const { jobId, stepId } of waiting) {
+        const step = findStep(snapshot.workflow, jobId, stepId)
+        if (state.status !== "waiting_human" || step?.type !== "human" ||
+            !await this.checkCorrection(featureId, snapshot, jobId, step) ||
+            store.correctionIdentity(featureId)?.revision !== revision) {
+          return "Cannot verify the current approval. Check the delivery before you try again."
+        }
+      }
+    }
     const allDecisions: Decision[] = []
     for (const { jobId, stepId } of waiting) {
       const current = store.getFeature(featureId)

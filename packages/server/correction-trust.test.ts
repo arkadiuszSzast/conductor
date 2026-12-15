@@ -13,7 +13,7 @@ import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
 import { featureState, jobRuntime } from "../core/testing.ts"
-import { actionStep, agentStep, commandStep, job, rerunJobs, workflow } from "../core/testing.ts"
+import { actionStep, agentStep, commandStep, humanStep, job, rerunJobs, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -159,7 +159,7 @@ test("answer delivery keeps the owner decision and pauses on revocation", async 
   } finally { db.close() }
 })
 
-test("the engine binds the PR and obtains fresh evidence for push, create, update and merge", async () => {
+test("repair repeats human approval before push, create, update and merge with fresh evidence", async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
   const caller = key("correct", "correct")
   install(signer.entry, caller.entry)
@@ -174,9 +174,15 @@ test("the engine binds the PR and obtains fresh evidence for push, create, updat
     const manifest = { ...original.manifest, name, inputs, run: { kind: "inprocess" as const, handler: name } }
     return { ...original, stepId: step.id, uses: step.uses, manifest, digest: computeActionDigest(manifest) }
   })
-  const flow: WorkflowSnapshot = { ...snapshot, workflow: workflow({ work: job(steps) }, {}),
+  const flow: WorkflowSnapshot = { ...snapshot, workflow: workflow({
+    edit: job([commandStep("edit", ["edit"])]),
+    review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
+    approval: job([humanStep("confirm", { prompt: "Check the revised work.", outcomes: { approved: { kind: "next" } } })], ["review"]),
+    work: job(steps, ["approval"]),
+  }, {}),
     actionBindings: Object.fromEntries(bindings.map(b => [JSON.stringify(["work", b.stepId]), b])) }
-  save({ ...policy, boundaries: steps.map((step, i) => ({ job: "work", step: step.id, operation: ["push", "create", "push", "merge"][i] })) })
+  save({ ...policy, restart: ["edit"], repair: { job: "review", step: "review", outcome: "reject" },
+    boundaries: steps.map((step, i) => ({ job: "work", step: step.id, operation: ["push", "create", "push", "merge"][i] })) })
   const db = new Database(":memory:")
   try {
     runMigrations(db)
@@ -188,8 +194,10 @@ test("the engine binds the PR and obtains fresh evidence for push, create, updat
       VALUES('q','p','local',7,'running','f',1,1)`)
     const scenarios = ["active", "finished"].map(scenario => ({ path: "spec.md", requirement: "display", scenario }))
     const contract = "c".repeat(64)
-    const head = "a".repeat(40)
+    const first = "a".repeat(40)
+    let head = first
     const update = "b".repeat(40)
+    const commands: string[] = []
     let remoteHead: string | null = null
     let pr: number | null = null
     const calls: string[] = []
@@ -207,24 +215,49 @@ test("the engine binds the PR and obtains fresh evidence for push, create, updat
           pr = 42
           return { ok: true, outputs: { number: pr } }
         }
+        if (request.verifiedHead !== update || request.verifiedRemoteHead !== update || request.pr !== 42) throw new Error("Wrong merge target")
         return { ok: true, outputs: { merged_sha: "d".repeat(40) } }
       } } }
     const payload = { revision: 0, head, decision: { version: 1, project: "p", feature: "f", queue: "q", contract,
-      scenarios, reference: "decision", revision: 1 } }
+      scenarios, reference: "repair-once", revision: 1 } }
     const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
     expect(await correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })).toBe("accepted")
     const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
-      log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      log: { log: () => {} }, process: { ...realProcessRunner, shell: async command => {
+        commands.push(command)
+        if (command === "edit" && commands.length > 1) head = "c".repeat(40)
+        return { code: 0, stdout: "", stderr: "", output: "" }
+      } }, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
       sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
         status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
     await engine.reconcile()
+    await engine.settleActions()
+    expect(store.getFeature("f")?.status).toBe("waiting_human")
+    await engine.approve("f", "First review")
+    await engine.settleActions()
+    expect(commands).toEqual(["edit", "review", "edit", "review"])
+    expect(calls).toEqual([])
+    const repeated = store.getFeature("f")!
+    expect(repeated.status).toBe("waiting_human")
+    expect(repeated.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
+    expect(repeated.jobs.approval?.steps.confirm?.outputs.prompt).toContain("repair-once")
+    expect(repeated.jobs.review?.reruns.review).toBe(1)
+    install(caller.entry)
+    expect(await engine.approve("f", "Invalid review")).toContain("Cannot verify")
+    expect(store.getFeature("f")?.status).toBe("paused")
+    expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
+    expect(calls).toEqual([])
+    install(signer.entry, caller.entry)
+    await engine.resume("f")
+    expect(store.getFeature("f")?.status).toBe("waiting_human")
+    await engine.approve("f", "Second review")
     await engine.settleActions()
     expect(calls).toEqual(["push", "create", "push", "merge"])
     expect(new Store(db).getFeature("f")?.pr).toBe(42)
     expect(db.query("SELECT pr FROM feature WHERE id='f'").get()).toEqual({ pr: 42 })
     expect(store.getFeature("f")?.status).toBe("done")
     expect(db.query("SELECT candidate, json_array_length(records) AS n FROM correction_evidence ORDER BY rowid").all())
-      .toEqual([head, head, update, update].map(candidate => ({ candidate, n: 2 })))
+      .toEqual([first, head, head, update, update].map(candidate => ({ candidate, n: 2 })))
   } finally { db.close() }
 })
 

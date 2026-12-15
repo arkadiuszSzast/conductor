@@ -16,7 +16,7 @@
 - [x] [test] Add a signed sample policy and executable test providers for decisions and evidence under `packages/server/test`.
 - [x] [test] Test the JSON interfaces with valid results and each refusal case. Include timeouts, malformed output and nonzero exits.
 - [ ] [server] Integrate the independent verifier and validate per-scenario artifacts and clarified values before each publication and merge.
-- [ ] [server] Bind merge to the reviewed SHA. Repeat affected human gates. Preserve exhausted limits and escalate once.
+- [x] [server] Bind merge to the reviewed SHA. Repeat affected human gates. Preserve exhausted limits and escalate once.
 - [x] [test] Verify old workflows with and without launch evidence, changed policy, runner credentials, competing requests and conflicting request IDs.
 - [x] [test] Verify restart, concurrent requests, stale decisions, uncertain execution, exhausted limits and normal resume.
 - [x] [test] Test repeated human gates, resume after clarification, cleanup without dispatch and refusal with a live process.
