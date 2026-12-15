@@ -1,10 +1,10 @@
-import { describe, expect, it } from "bun:test"
+import { afterAll, describe, expect, it } from "bun:test"
 import { gitWorktree } from "./src/actions/git-worktree.ts"
 import { gitWorktreeRemove } from "./src/actions/git-worktree-remove.ts"
 import { gitPush } from "./src/actions/git-push.ts"
 import { publishFromMirror } from "./src/correction-publisher.ts"
 import { realProcessRunner } from "./src/process.ts"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { githubPrCreate } from "./src/actions/github-pr-create.ts"
@@ -174,13 +174,31 @@ describe("git/worktree-remove", () => {
 })
 
 describe("git/push", () => {
-  const mirror = { directory: "/private/mirror", repository: "org/project", branch: "feat/x", base: "main", feature: "f", token: "fixture" }
+  const fixture = mkdtempSync(join(tmpdir(), "private-mirror-"))
+  afterAll(() => rmSync(fixture, { recursive: true, force: true }))
+  writeFileSync(join(fixture, "config"), "[core]\n bare = true\n")
+  const mirror = { directory: fixture, repository: "org/project", branch: "feat/x", base: "main", feature: "f", token: "fixture" }
   const mirrorConfig = () => ok("core.bare\ntrue\0")
   const publication = { operation: "push" as const, branch: mirror.branch, base: mirror.base, feature: "f", runId: "r",
     verifiedHead: "e".repeat(40), verifiedRemoteHead: null, pr: null }
+  it("rejects redirected or missing mirror configuration before starting a process", async () => {
+    const outer = mkdtempSync(join(fixture, "outer-"))
+    const linked = mkdtempSync(join(fixture, "linked-"))
+    symlinkSync(join(fixture, "config"), join(linked, "config"))
+    const shared = mkdtempSync(join(fixture, "shared-"))
+    writeFileSync(join(shared, "config"), "[core]\n bare = true\n")
+    writeFileSync(join(shared, "commondir"), "..\n")
+    const alias = join(fixture, "alias")
+    symlinkSync(fixture, alias)
+    const runner = new FakeProcess()
+    for (const directory of [outer, linked, shared, alias]) {
+      expect((await publishFromMirror(runner, { ...mirror, directory }, publication)).ok).toBe(false)
+    }
+    expect(runner.calls).toHaveLength(0)
+  })
   it("publishes to a temporary Git repository without running hooks and rejects stale leases", async () => {
     const root = mkdtempSync(join(tmpdir(), "publisher-"))
-    const directory = join(root, "mirror.git")
+    const directory = mkdtempSync(join(root, "mirror.git-"))
     const destination = join(root, "destination.git")
     const marker = join(root, "hook-ran")
     const git = async (...args: string[]) => {
