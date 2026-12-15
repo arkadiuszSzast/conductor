@@ -91,14 +91,23 @@ test("independent locks refuse concurrent work on one feature and release on fai
   const { dir } = setup()
   const first = correctionLock(dir)
   const second = correctionLock(dir)
+  const probe = async () => {
+    const result = await realProcessRunner.exec([process.execPath, join(import.meta.dir, "test/correction/lock.ts")], {
+      cwd: dir, exactEnv: true, timeoutMs: 2000,
+    })
+    expect(result.code).toBe(0)
+    return result.stdout.trim()
+  }
   let calls = 0
   const work = async () => ++calls
   await expect(first("f", async () => {
     await expect(second("f", work)).rejects.toThrow()
+    expect(await probe()).toBe("busy")
     expect(await second("other", work)).toBe(1)
     throw new Error("interrupted")
   })).rejects.toThrow("interrupted")
   expect(await second("f", work)).toBe(2)
+  expect(await probe()).toBe("entered")
 })
 
 function fixture() {
