@@ -327,6 +327,20 @@ describe("3.3: ManagedSessions — create/prompt/status lifecycle", () => {
     })
   })
 
+  it("releases a consumed slot if the attempt loses credential authority before session creation", async () => {
+    const { spawner } = fakeSpawner(cooperativeAgent())
+    const sessions = new ManagedSessions({ ...baseDeps({ maxConcurrent: 1, deadlines: { killMs: 5 },
+      reportBridge: () => { throw new Error("The attempt is no longer active.") } }), spawner })
+    const prepare = () => sessions.prepare({ projectDir: "/tmp", directory: "/tmp", agent: "build" })
+    const prepared = await prepare()
+    if (!prepared.ok) throw new Error("prepare failed")
+    try {
+      await expect(sessions.createSession({ title: "t", runId: "run", directory: "/tmp", reservationId: prepared.reservationId }))
+        .rejects.toThrow("no longer active")
+      expect((await prepare()).ok).toBe(true)
+    } finally { await sessions.stop() }
+  })
+
   it("refuses an unadvertised mode without prompting", async () => {
     let prompts = 0
     const { spawner } = fakeSpawner(() => buildAgent({ name: "missing-mode" })

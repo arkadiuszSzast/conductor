@@ -302,6 +302,18 @@ export class ManagedSessions implements SessionClient {
     reservation.consumed = true
     if (reservation.killTimer) clearTimeout(reservation.killTimer)
 
+    try {
+      return await this.openReservedSession(reservation, { ...input, runId: input.runId, reservationId: input.reservationId })
+    } catch (error) {
+      // The expiry timer no longer protects a consumed reservation. Setup can fail before the first write.
+      await this.releaseReservation(reservation.id, "session setup failed")
+      throw error
+    }
+  }
+
+  private async openReservedSession(reservation: Reservation, input: {
+    runId: string; reservationId: string; directory: string; operationId?: string
+  }): Promise<{ id: string }> {
     const bridge = input.runId ? this.deps.reportBridge?.(input.runId) : undefined
     const request: schema.NewSessionRequest = {
       cwd: input.directory,
