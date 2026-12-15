@@ -149,6 +149,9 @@ test("the receipt, retry cancellation, intent and transition commit together exa
         contract: "contract", reference: "decision", revision: 1, scenarios: [{ path: "spec", requirement: "r", scenario: "s" }] } },
     }
     const wait = db.query("SELECT status FROM resource_wait WHERE id='wait'")
+    const retry = store.scheduleRetry({ featureId: id, jobId: "review", stepId: "check", attempts: 1,
+      startedAt: 1, nextAttemptAt: 10, delayMs: 9, scheduleSource: "backoff", maxAttempts: 2, maxElapsedMs: 1000,
+      failure: { class: "transient_upstream", diagnostic: "503", source: "runner" } })!
     store.insertFindings(id, "edit", [{ path: "test", line: 1, severity: "major", tags: [], body: "obsolete" }])
     db.run("UPDATE finding SET source_job_id='work' WHERE feature_id=?", [id])
     expect(store.acceptCorrection(graph, { ...verified, revision: 2 }).status).toBe("stale_revision")
@@ -160,12 +163,16 @@ test("the receipt, retry cancellation, intent and transition commit together exa
     expect(store.clarification(id)).toBeNull()
     expect(store.getFeature(id)).toEqual(paused)
     expect(wait.get()).toEqual({ status: "waiting" })
+    expect(store.getOpenRetryEpisode(id, "review", "check")?.id).toBe(retry.id)
     expect(store.listFindings(id)[0]?.historical).toBeUndefined()
     db.run("DROP TRIGGER stop_transition")
     expect(store.acceptCorrection(graph, verified).status).toBe("accepted")
     expect(wait.get()).toEqual({ status: "closed" })
     expect(store.getFeature(id)?.status).toBe("running")
     const reopened = new Store(db)
+    expect(reopened.getOpenRetryEpisode(id, "review", "check")).toBeNull()
+    expect(reopened.claimRetryEpisode(retry.id, 100)).toBeNull()
+    expect(reopened.claimResourceWait("wait", 100)).toBeNull()
     const history = reopened.listFindings(id)
     expect(history[0]).toMatchObject({ historical: true, body: "obsolete", id: "F1" })
     expect(reopened.setFindingStatus(id, "F1", "fixed")).toBe(false)

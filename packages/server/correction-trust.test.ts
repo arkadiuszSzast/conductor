@@ -417,7 +417,11 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     const credential = store.issueCredential({ runId, attempt: 1, processGeneration: 0, tokenHash: "test", issuedAt: 0 })
     expect(await submit()).toBe("unsafe_state")
     store.revokeCredential(credential.id, "test")
+    expect(store.getPendingRunAction(id)?.runId).toBe(runId)
     expect(await submit()).toBe("accepted")
+    expect(store.getPendingRunAction(id)).toBeNull()
+    expect(store.concludeRun(runId, "succeeded", {}, { kind: "step.completed", jobId: "work", stepId: "edit" },
+      { decisions: [{ kind: "finish" }], patch: { status: "done" } }).claimed).toBe(false)
     expect(store.getFence(runId)?.cleanupState).toBe("confirmed_terminated")
     expect(store.listRunnerOperations(runId)[0]?.phase).toBe("unknown")
     expect(store.transitionOperationPhase(op.id, "sending", "submitted")).toBe(false)

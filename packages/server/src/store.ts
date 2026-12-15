@@ -2958,6 +2958,10 @@ export class Store implements RunnerSafetyStore {
       this.db.run(`INSERT INTO correction_cleanup(run_id,attempt,daemon_generation,process_generation,caller,request_id,time_created)
         VALUES(?,?,?,?,?,?,?)`, [runId, target.attempt, target.daemonGeneration, target.processGeneration, caller, requestId, now])
       this.db.run("UPDATE runner_binding SET phase='concluded', time_updated=? WHERE run_id=?", [now, runId])
+      // Only retire the fence notification that has no effect. Keep any escalation pending.
+      this.db.run(`UPDATE run SET action_handled=1 WHERE id=? AND action_handled=0
+        AND json_extract(completion_event,'$.kind')='step.execution_unknown'
+        AND json_array_length(completion_decisions)=1 AND json_extract(completion_decisions,'$[0].kind')='noop'`, [runId])
       this.db.run("UPDATE feature SET time_updated=? WHERE id=?", [now, feature])
       return true
     })()
