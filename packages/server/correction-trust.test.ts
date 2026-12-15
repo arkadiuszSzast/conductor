@@ -109,6 +109,75 @@ function fixture() {
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
 
+test("the engine binds the PR and obtains fresh evidence for push, create, update and merge", async () => {
+  const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
+  const caller = key("correct", "correct")
+  install(signer.entry, caller.entry)
+  const steps = [actionStep("send", "git/push@v1", { with: { branch: "local" } }),
+    actionStep("open", "github/pr-create@v1", { with: { head: "local", title: "Update" } }),
+    actionStep("update", "git/push@v1", { with: { branch: "local" } }),
+    actionStep("merge", "github/pr-merge@v1", { with: { pr: "{{ steps.open.outputs.number }}" } })]
+  const original = Object.values(snapshot.actionBindings)[0]!
+  const bindings = steps.map(step => {
+    const name = step.uses.split("@")[0]!
+    const inputs = Object.fromEntries(Object.keys(step.with).map(key => [key, { type: "string", presence: "required" } as const]))
+    return { ...original, stepId: step.id, uses: step.uses, manifest: { ...original.manifest, name, inputs,
+      run: { kind: "inprocess" as const, handler: name } } }
+  })
+  const flow: WorkflowSnapshot = { ...snapshot, workflow: workflow({ work: job(steps) }, {}),
+    actionBindings: Object.fromEntries(bindings.map(b => [JSON.stringify(["work", b.stepId]), b])) }
+  save({ ...policy, boundaries: steps.map((step, i) => ({ job: "work", step: step.id, operation: ["push", "create", "push", "merge"][i] })) })
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated,workflow_digest)
+      VALUES('f','local','p','test','test',?,'paused',1,1,?)`, [JSON.stringify(state), workflowDigest])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('q','p','local',7,'running','f',1,1)`)
+    const scenarios = ["active", "finished"].map(scenario => ({ path: "spec.md", requirement: "display", scenario }))
+    const contract = "c".repeat(64)
+    const head = "a".repeat(40)
+    const update = "b".repeat(40)
+    let remoteHead: string | null = null
+    let pr: number | null = null
+    const calls: string[] = []
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, workflow: () => ({ state: "valid", snapshot: flow }),
+      exclusive: (_, work) => work(), inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios,
+        clean: true, stopped: true, unpublished: remoteHead === null, isolated: true, remote: remoteHead ? "present" : "absent",
+        head: pr ? update : head, publication: { reviewedHead: pr ? update : head, archiveMatches: true, remoteHead, base: "main", pr } }),
+      publisher: { publish: async request => {
+        calls.push(request.operation)
+        if (request.operation === "push") {
+          remoteHead = request.verifiedHead
+          return { ok: true, outputs: { sha: remoteHead } }
+        }
+        if (request.operation === "create") {
+          pr = 42
+          return { ok: true, outputs: { number: pr } }
+        }
+        return { ok: true, outputs: { merged_sha: "d".repeat(40) } }
+      } } }
+    const payload = { revision: 0, head, decision: { version: 1, project: "p", feature: "f", queue: "q", contract,
+      scenarios, reference: "decision", revision: 1 } }
+    const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
+    expect(await correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })).toBe("accepted")
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+      log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
+        status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    await engine.reconcile()
+    await engine.settleActions()
+    expect(calls).toEqual(["push", "create", "push", "merge"])
+    expect(new Store(db).getFeature("f")?.pr).toBe(42)
+    expect(db.query("SELECT pr FROM feature WHERE id='f'").get()).toEqual({ pr: 42 })
+    expect(store.getFeature("f")?.status).toBe("done")
+    expect(db.query("SELECT candidate, json_array_length(records) AS n FROM correction_evidence ORDER BY rowid").all())
+      .toEqual([head, head, update, update].map(candidate => ({ candidate, n: 2 })))
+  } finally { db.close() }
+})
+
 test("the engine repairs a verified failure once in the same delivery and escalates the next failure", async () => {
   const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
   const caller = key("correct", "correct")
@@ -313,7 +382,7 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
       expect(ctx).toEqual({ feature: "f", runId, verifiedHead: input.candidate, verifiedRemoteHead: null,
         branch: "local", base: "main", pr: null, operation: "push" })
       sent.push(ctx.verifiedHead)
-      return { ok: true, outputs: {} }
+      return { ok: true, outputs: { sha: ctx.verifiedHead } }
     } }
     const send = () => publishCorrected(store, env, runId, Object.values(snapshot.actionBindings)[0]!, {
       featureId: "f", jobId: "work", stepId: "send", inputs: { branch: "local" }, workdir: "test", capabilities: [],

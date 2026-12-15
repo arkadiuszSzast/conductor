@@ -55,7 +55,7 @@ export interface VerifiedCorrection {
   head: string
   decision: OwnerDecision
   roots: readonly string[]
-  publication: readonly { job: string; step: string }[]
+  publication: readonly { job: string; step: string; operation?: "push" | "create" | "merge" }[]
 }
 
 type CorrectionResult = { status: "accepted" | "duplicate"; receipt: VerifiedCorrection } |
@@ -2080,6 +2080,17 @@ export class Store implements RunnerSafetyStore {
       this.db.run("UPDATE answer_delivery SET status = 'cancelled', time_updated = ? WHERE run_id = ? AND status IN ('pending','claimed','submitted')", [this.clock.now(), runId])
       const run = this.db.query("SELECT feature_id, job_id, step_id FROM run WHERE id = ?").get(runId) as { feature_id: string; job_id: string; step_id: string } | null
       if (!run) return false
+      if (options?.publication && status === "succeeded" && this.clarification(run.feature_id)?.publication.some(
+        boundary => boundary.job === run.job_id && boundary.step === run.step_id && boundary.operation === "create")) {
+        const number = detail?.outputs?.number
+        const pr = Number(number)
+        const state = this.getFeature(run.feature_id)
+        if (!Number.isSafeInteger(pr) || pr < 1 || String(pr) !== number || state?.pr !== null ||
+            !this.db.query(`UPDATE feature SET pr=?, state=? WHERE id=? AND pr IS NULL RETURNING id`)
+              .get(pr, JSON.stringify({ ...state, pr }), run.feature_id)) {
+          throw new Error("Cannot bind the confirmed pull request to this delivery.")
+        }
+      }
       if (status === "succeeded") this.clearAttentionTx(run.feature_id, run.job_id, run.step_id, true)
       if (options?.review) {
         const review = options.review

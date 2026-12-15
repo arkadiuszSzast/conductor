@@ -39,8 +39,8 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       } else if (proof.unpublished || !target.remoteHead || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(target.remoteHead) ||
           target.pr !== state.pr) return null
     } else {
-      if (proof.remote !== "present" || target.remoteHead !== proof.head) return null
-      if (boundary.operation === "create" && (inputs.head !== state.branch || (inputs.base ?? "main") !== target.base)) return null
+      if (proof.remote !== "present" || proof.unpublished !== false || target.remoteHead !== proof.head) return null
+      if (boundary.operation === "create" && (state.pr !== null || target.pr !== null || inputs.head !== state.branch || (inputs.base ?? "main") !== target.base)) return null
       if (boundary.operation === "merge" && (!target.pr || target.pr !== state.pr || Number(inputs.pr) !== target.pr)) return null
     }
     // The publication service owns its repository. Never send the runner's directory or environment.
@@ -77,6 +77,12 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       return { ok: "repair" as const, revision, event: { kind: "publication.failed_check" as const, jobId, stepId, gate,
         reason: `Fix these failed scenarios without changing the approved contract: ${canonical(evidence.failed)}` } }
     }
-    return publisher.publish(request)
+    const result = await publisher.publish(request)
+    if (result.ok !== true) return null
+    if (request.operation === "push" && result.outputs.sha !== proof.head) return null
+    if (request.operation === "create" && (!Number.isSafeInteger(result.outputs.number) || Number(result.outputs.number) < 1)) return null
+    if (request.operation === "merge" && (typeof result.outputs.merged_sha !== "string" ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.outputs.merged_sha))) return null
+    return result
   })
 }
