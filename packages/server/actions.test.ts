@@ -175,6 +175,7 @@ describe("git/worktree-remove", () => {
 
 describe("git/push", () => {
   const mirror = { directory: "/private/mirror", repository: "org/project", branch: "feat/x", base: "main", feature: "f", token: "fixture" }
+  const mirrorConfig = () => ok("core.bare\ntrue\0")
   const publication = { operation: "push" as const, branch: mirror.branch, base: mirror.base, feature: "f", runId: "r",
     verifiedHead: "e".repeat(40), verifiedRemoteHead: null, pr: null }
   it("publishes to a temporary Git repository without running hooks and rejects stale leases", async () => {
@@ -198,6 +199,7 @@ describe("git/push", () => {
       const second = await commit("second")
       const third = await commit("third")
       await git("clone", "--no-local", "--bare", "agent", directory)
+      await git("-C", directory, "remote", "remove", "origin")
       await git("init", "--bare", destination)
       for (const dir of [directory, join(root, "agent/.git")]) {
         writeFileSync(join(dir, "hooks/pre-push"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o700 })
@@ -216,6 +218,11 @@ describe("git/push", () => {
         await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, verifiedHead)
         return (await publishFromMirror(offline, { ...mirror, directory }, { ...publication, verifiedHead, verifiedRemoteHead })).ok
       }
+      for (const key of ["http.proxy", "url.https://example.invalid/.insteadOf", "include.path", "http.sslVerify"]) {
+        await git("-C", directory, "config", key, key === "http.sslVerify" ? "false" : "https://example.invalid/")
+        expect(await push(first, null)).toBe(false)
+        await git("-C", directory, "config", "--unset", key)
+      }
       expect(await push(first, null)).toBe(true)
       expect(await push(second, first)).toBe(true)
       expect(await push(third, first)).toBe(false)
@@ -226,13 +233,13 @@ describe("git/push", () => {
   })
   it("keeps credentials out of local checks and pushes only from the publisher mirror", async () => {
     const process_ = new FakeProcess()
-    process_.handlers = [() => ok("true"), () => ok(publication.verifiedHead), () => ok(), () => ok(publication.verifiedHead), () => ok()]
+    process_.handlers = [mirrorConfig, () => ok("true"), () => ok(publication.verifiedHead), () => ok(), () => ok(publication.verifiedHead), () => ok()]
     const untrusted = { ...publication, workdir: "/agent", remote: "other", env: { GIT_DIR: "/agent" } }
     expect(await publishFromMirror(process_, mirror, untrusted)).toEqual({ ok: true, outputs: { sha: publication.verifiedHead } })
     for (const { command, options } of process_.calls) {
       expect(options.cwd).toBe(mirror.directory)
       expect(options.exactEnv).toBe(true)
-      expect(options.env?.GIT_DIR).toBeUndefined()
+      expect(options.env?.GIT_DIR).toBe(mirror.directory)
       expect(command).toContain("core.hooksPath=/dev/null")
       expect(options.env?.GH_TOKEN).toBe(command.includes("push") ? mirror.token : undefined)
     }
@@ -242,25 +249,25 @@ describe("git/push", () => {
     const info = { number: 42, headRefOid: publication.verifiedHead, headRefName: mirror.branch, baseRefName: mirror.base, isCrossRepository: false }
     for (const change of [{}, { number: 43 }, { headRefName: "other" }, { baseRefName: "other" }, { isCrossRepository: true }, { mergeCommit: null }]) {
       const process_ = new FakeProcess()
-      process_.handlers = [() => ok("true"), () => ok(publication.verifiedHead), () => ok(JSON.stringify({ ...info, state: "OPEN" })),
+      process_.handlers = [mirrorConfig, () => ok("true"), () => ok(publication.verifiedHead), () => ok(JSON.stringify({ ...info, state: "OPEN" })),
         () => ok(), () => ok(JSON.stringify({ ...info, state: "MERGED", mergeCommit: { oid: "c".repeat(40) }, ...change }))]
       const result = await publishFromMirror(process_, mirror, { ...publication, operation: "merge", pr: 42,
         verifiedRemoteHead: publication.verifiedHead, resolveThreads: false, deleteBranch: true })
       const valid = Object.keys(change).length === 0
       expect(result.ok).toBe(valid)
-      expect(process_.argv()[3]?.slice(-2)).toEqual(["--match-head-commit", publication.verifiedHead])
-      expect(process_.calls.length).toBe(valid ? 7 : 5)
+      expect(process_.argv()[4]?.slice(-2)).toEqual(["--match-head-commit", publication.verifiedHead])
+      expect(process_.calls.length).toBe(valid ? 8 : 6)
       if (valid) {
         const ref = `refs/heads/${mirror.branch}`
-        expect(process_.argv()[5]?.slice(-4)).toEqual([`--force-with-lease=${ref}:${publication.verifiedHead}`, "--", "https://github.com/org/project.git", `:${ref}`])
-        expect(process_.argv()[6]?.slice(-5)).toEqual(["update-ref", "--no-deref", "-d", ref, publication.verifiedHead])
+        expect(process_.argv()[6]?.slice(-4)).toEqual([`--force-with-lease=${ref}:${publication.verifiedHead}`, "--", "https://github.com/org/project.git", `:${ref}`])
+        expect(process_.argv()[7]?.slice(-5)).toEqual(["update-ref", "--no-deref", "-d", ref, publication.verifiedHead])
       }
     }
   })
   it("rejects a checkout, stale mirror or retargeted PR before any write", async () => {
     for (const failure of ["checkout", "stale", "retargeted"]) {
       const process_ = new FakeProcess()
-      process_.handlers = [() => ok(failure === "checkout" ? "false" : "true"), () => ok(failure === "stale" ? "b".repeat(40) : publication.verifiedHead),
+      process_.handlers = [mirrorConfig, () => ok(failure === "checkout" ? "false" : "true"), () => ok(failure === "stale" ? "b".repeat(40) : publication.verifiedHead),
         () => ok(JSON.stringify({ number: 42, state: "OPEN", headRefOid: publication.verifiedHead, headRefName: mirror.branch,
           baseRefName: "other", isCrossRepository: false }))]
       expect((await publishFromMirror(process_, mirror, { ...publication, operation: "merge", pr: 42,

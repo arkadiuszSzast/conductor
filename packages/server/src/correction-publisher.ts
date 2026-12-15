@@ -48,14 +48,22 @@ export async function publishFromMirror(inner: ProcessRunner, target: Publicatio
         if (args[1] !== "-D" || args[2] !== branch) throw new Error("Unexpected local branch.")
         args = ["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, verifiedHead]
       }
+      const gitEnv = { ...common, GIT_DIR: directory, GIT_CEILING_DIRECTORIES: directory }
       return inner.exec(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper=",
+        "-c", "http.sslVerify=true", "-c", "http.proxy=",
         "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
         ...(remote ? ["-c", "credential.helper=!gh auth git-credential"] : []), ...args],
-      { ...options, env: remote ? { ...common, GH_TOKEN: token } : common })
+      { ...options, env: remote ? { ...gitEnv, GH_TOKEN: token } : gitEnv })
     },
   }
   try {
     const cwd = { cwd: directory }
+    // A publisher mirror has no remotes. Reject includes and URL rewrites before using credentials.
+    const config = await runner.exec(["git", "config", "--local", "--no-includes", "--null", "--list"], cwd)
+    if (config.code !== 0 || !config.stdout.endsWith("\0") || config.stdout.length > 4096) return refused
+    const entries = config.stdout.slice(0, -1).split("\0")
+    if (!entries.includes("core.bare\ntrue") || entries.some(entry =>
+      !/^(?:core\.(?:bare|filemode|logallrefupdates|ignorecase|precomposeunicode)\n(?:true|false)|core\.repositoryformatversion\n[01]|extensions\.objectformat\nsha256)$/.test(entry))) return refused
     const bare = await runner.exec(["git", "rev-parse", "--is-bare-repository"], cwd)
     if (bare.code !== 0 || bare.stdout.trim() !== "true") return refused
     const head = await runner.exec(["git", "rev-parse", "--verify", `refs/heads/${branch}^{commit}`], cwd)
