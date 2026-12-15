@@ -465,7 +465,9 @@ export class Engine {
     const context = buildEvalContext(snapshot.workflow, state, jobId, feedback)
     const rendered = renderTemplate(step.prompt, context)
     for (const error of rendered.errors) log.log(`feature=${state.slug} gate=${jobId}/${stepId}: ${error}`)
-    store.mergeStepOutputs(featureId, jobId, stepId, { prompt: rendered.text })
+    const receipt = store.clarification(featureId)
+    const prompt = receipt ? `${rendered.text}\n\nOwner decision:\n${JSON.stringify(receipt.decision)}` : rendered.text
+    store.mergeStepOutputs(featureId, jobId, stepId, { prompt })
   }
 
   // ------------------------------------------------------------- execution

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { migrations, runMigrations } from "./src/migrations.ts"
-import { interpret, planCorrection, type PipelineEvent } from "@conductor/core"
+import { buildEvalContext, interpret, planCorrection, renderTemplate, type PipelineEvent } from "@conductor/core"
 import { actionStep, rerunJobs } from "../core/testing.ts"
 import { backoff, commandStep, featureState, humanStep, job, jobRuntime, workflow } from "../core/testing.ts"
 import { applyPatch } from "./src/state.ts"
@@ -43,6 +43,20 @@ const paused = featureState({
   approval: jobRuntime({ status: "succeeded", reruns: { approve: 1 },
     steps: { approve: { status: "succeeded", outputs: { notes: "obsolete" } } } }),
 }, { status: "paused" })
+
+test("a corrected prompt excludes old guidance copied by preparation without losing the checkout", () => {
+  const task = "{{ feature.title }} — {{ feature.description }}"
+  const flow = workflow({ ...graph.jobs, prepare: job([commandStep("init", ["init"])], [], undefined,
+    { task, path: "{{ steps.init.outputs.path }}" }) }, {})
+  const state = { ...paused, title: "Old title", description: "Drop the line", slug: "delivery",
+    jobs: { ...paused.jobs, prepare: jobRuntime({ status: "succeeded", outputs: { task: "Drop the line", path: "/checkout" } }) } }
+  const prompt = `${task} {{ needs.prepare.outputs.task }} {{ needs.prepare.outputs.path }}`
+  const render = (s: typeof paused) => renderTemplate(prompt, buildEvalContext(flow, s, "work")).text
+  const corrected = applyPatch(state, planCorrection(flow, state, ["work"])!.patch)
+  expect(render(corrected)).toBe("delivery —  delivery /checkout")
+  expect(render(state)).toBe("Old title — Drop the line Drop the line /checkout")
+  expect(corrected.jobs.prepare?.outputs.task).toBe("Drop the line")
+})
 
 test("correction keeps preparation and budgets but removes downstream decisions", () => {
   const plan = planCorrection(graph, paused, ["work"])!
