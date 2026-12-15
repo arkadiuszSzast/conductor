@@ -16,6 +16,16 @@ Keep correction disabled until a second review accepts the implementation. Test 
 
 The Linux account test uses temporary files and two unprivileged user IDs. It tests file permissions and a changed client program. It does not test the installed services or network restrictions.
 
+## Local integration limits
+
+The process test starts a client and two services under one account. Each service accepts only its assigned role and program. The test stops on an incorrect role, a missing service or a program error.
+
+`correctionLock` uses a separate SQLite file for each feature. The API and engine must share one lock instance and a private directory outside the checkout. Other processes must use the same directory. The store prevents other steps from starting while a publication run is active.
+
+`acpTermination` accepts only an ACP attempt with evidence that the executor stopped the process group. It rejects a bound session, a possible prompt delivery or a pending answer. The store repeats these tests before it records cleanup. A missing record or an OpenCode interrupt gives no proof.
+
+`gitInspection` compares the checkout path, branch and commit with the trusted target and reads the exact remote branch. The local reader must run in isolation without credentials. The remote reader needs independent read access. An unavailable remote gives no proof of absence. The host must still supply independent evidence of prior publication, isolation, approvals, reviews and archive contents.
+
 ## Commands
 
 Read `revision` and `clarificationUsed` from `GET /v1/features/{id}`. Each feature permits one accepted correction. A refusal consumes no allowance. A correction does not renew attempt or review limits.
