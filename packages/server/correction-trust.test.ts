@@ -249,6 +249,13 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
       featureId: "f", jobId: "work", stepId: "send", inputs: { branch: "local" }, workdir: "test", capabilities: [],
     })
     expect(await send()).toBeNull()
+    const revision = store.correctionIdentity("f")!.revision
+    expect(store.stopPublication("f", runId, revision - 1)).toBe(false)
+    expect(store.stopPublication("f", "obsolete", revision)).toBe(false)
+    expect(store.concludeRun(runId, "succeeded", {}, { kind: "step.completed", jobId: "work", stepId: "send" },
+      { decisions: [{ kind: "finish" }], patch: { status: "done" } },
+      { publication: { featureId: "f", revision: revision - 1 } }).claimed).toBe(false)
+    expect(store.getRunById(runId)?.status).toBe("running")
     local.publication = { reviewedHead: local.head, archiveMatches: true, remoteHead: null, base: "main", pr: null }
     local.head = "b".repeat(40)
     expect(await send()).toBeNull()
@@ -284,6 +291,9 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     await engine.reconcile()
     expect(store.getFeature("f")?.status).toBe("escalated")
     expect(store.listRuns("f")).toHaveLength(1)
+    expect(store.getRunById(runId)?.status).toBe("uncertain")
+    expect(store.getActiveRunForStep("f", "work", "send")).toBeNull()
+    expect(store.stopPublication("f", runId, revision)).toBe(false)
     expect(sent).toEqual([input.candidate])
   } finally { db.close() }
   writeFileSync(policy.evidence.path, "changed")

@@ -1008,21 +1008,33 @@ export class Store implements RunnerSafetyStore {
     this.emit({ kind: "transition", featureId })
   }
 
-  /**
-   * Reconciliation repair for legacy stranded records: a feature whose
-   * every job is terminal with at least one failure cannot reach
-   * `escalated` through any interpreter event (there is no running step
-   * left to fail), yet must not stay falsely `running`. This marks it
-   * escalated with the invariant reason and appends an audit entry —
-   * the only I/O repair path that bypasses the pure interpreter, and it
-   * is only invoked by the reconciler when the invariant check reports
-   * a stranded feature.
-   */
   markEscalated(featureId: string, reason: string): boolean {
+    return this.escalateOnce(featureId, reason)
+  }
+
+  stopPublication(featureId: string, runId: string, revision: number): boolean {
+    return this.escalateOnce(featureId, "", { runId, revision })
+  }
+
+  private escalateOnce(featureId: string, reason: string, publication?: { runId: string; revision: number }): boolean {
     const now = this.clock.now()
     const changed = this.db.transaction(() => {
       const row = this.db.query("SELECT status, state FROM feature WHERE id = ?").get(featureId) as { status: string; state: string } | null
       if (!row || row.status === "escalated" || row.status === "done" || row.status === "abandoned") return false
+      if (publication) {
+        const { runId, revision } = publication
+        const current = this.correctionIdentity(featureId)
+        const run = this.getRunById(runId)
+        if (row.status !== "running" || current?.revision !== revision || run?.featureId !== featureId || run.status !== "running" ||
+            current.state.jobs[run.jobId]?.currentStep !== run.stepId ||
+            !this.clarification(featureId)?.publication.some(b => b.job === run.jobId && b.step === run.stepId)) return false
+        const evidence = this.db.query("SELECT records FROM correction_evidence WHERE run_id=?").get(runId) as { records: string } | null
+        // A passing record commits before the publisher starts. A crash can hide its result.
+        const uncertain = evidence && !JSON.parse(evidence.records).some((record: string) => JSON.parse(record).outcome === "fail")
+        reason = uncertain ? "The publication result is unknown. Check the remote repository." : "The checks blocked publication before dispatch."
+        this.db.run("UPDATE run SET status=?, reason=?, time_finished=? WHERE id=?", [uncertain ? "uncertain" : "failed", reason, now, runId])
+        this.revokeCredentialsForRun(runId, "run_concluded")
+      }
       const stateObj = JSON.parse(row.state) as Record<string, unknown>
       stateObj["status"] = "escalated"
       this.db.run(
@@ -2006,6 +2018,7 @@ export class Store implements RunnerSafetyStore {
     options?: {
       /** Synchronous scoped authorization, inside the conclusion transaction. */
       readonly authorize?: () => void
+      readonly publication?: { featureId: string; revision: number }
       readonly review?: AcceptedReview
       readonly persistDecisions?: readonly Decision[]
       readonly retrySchedule?: {
@@ -2029,6 +2042,13 @@ export class Store implements RunnerSafetyStore {
     let episode: RetryEpisodeRecord | null = null
     const claimed = this.db.transaction(() => {
       options?.authorize?.()
+      if (options?.publication) {
+        const { featureId, revision } = options.publication
+        const current = this.correctionIdentity(featureId)
+        const run = this.getRunById(runId)
+        if (current?.revision !== revision || current.state.status !== "running" || run?.featureId !== featureId ||
+            current.state.jobs[run.jobId]?.currentStep !== run.stepId) return false
+      }
       const result = this.db.run(
         `UPDATE run SET status = ?, outputs = ?, reason = ?, failure_class = ?, failure_source = ?, failure_retry_hint_ms = ?,
                         completion_event = ?, completion_decisions = ?, action_handled = 0, time_finished = ?

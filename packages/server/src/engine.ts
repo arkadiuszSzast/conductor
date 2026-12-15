@@ -1236,20 +1236,22 @@ export class Engine {
       if (text !== "") store.appendRunLog(runId, [{ source: "action", text }])
     }
     const execution = (async () => {
+      const publication = store.clarification(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
+      const revision = publication ? store.correctionIdentity(featureId)?.revision : undefined
       try {
-        const publication = store.clarification(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
         const result = publication
           ? await publishCorrected(store, this.deps.corrections!, runId, binding, ctx).catch(() => null)
           : await actions.execute(binding, ctx, { runLog })
+        if (publication && (revision === undefined || store.correctionIdentity(featureId)?.revision !== revision)) return
         if (result?.ok === "repair") {
           const current = store.correctionIdentity(featureId)
           if (current?.revision !== result.revision || current.state.status !== "running" ||
               this.deps.workflows(current.project)?.workflowDigest !== current.recordedDigest) return
-          await this.concludeAndDispatch(featureId, runId, "failed", { reason: result.event.reason }, result.event)
+          await this.concludeAndDispatch(featureId, runId, "failed", { reason: result.event.reason }, result.event, undefined, undefined, result.revision)
           return
         }
         if (!result || (publication && result.ok !== true)) {
-          store.markEscalated(featureId, "Publication blocked. Check the evidence and remote state before any further action.")
+          if (revision !== undefined) store.stopPublication(featureId, runId, revision)
           return
         }
         if (result.ok === "pending") {
@@ -1287,8 +1289,13 @@ export class Engine {
         await this.concludeAndDispatch(
           featureId, runId, "succeeded", { outputs },
           { kind: "step.completed", jobId, stepId, outcome: DEFAULT_OUTCOME, outputs },
+          undefined, undefined, revision,
         )
       } catch (err) {
+        if (publication) {
+          if (revision !== undefined) store.stopPublication(featureId, runId, revision)
+          return
+        }
         const reason = boundDiagnostic(`action host error: ${errorMessage(err)}`)
         await this.concludeAndDispatch(
           featureId, runId, "failed",
@@ -1342,6 +1349,7 @@ export class Engine {
     event: PipelineEvent,
     review?: AcceptedReview,
     authorize?: () => void,
+    publicationRevision?: number,
   ): Promise<boolean> {
     const { store, log } = this.deps
     const state = store.getFeature(featureId)
@@ -1377,6 +1385,7 @@ export class Engine {
 
     const result = store.concludeRun(runId, status, detail, event, transition, {
       persistDecisions: decisions,
+      ...(publicationRevision !== undefined ? { publication: { featureId, revision: publicationRevision } } : {}),
       ...(authorize ? { authorize } : {}),
       ...(review ? { review } : {}),
       ...(plan?.retrySchedule ? { retrySchedule: plan.retrySchedule } : {}),
@@ -2654,7 +2663,8 @@ export class Engine {
         }
       } else if (step.type === "action" && !this.actionRuns.has(active.id)) {
         if (store.clarification(feature.id)?.publication.some(b => b.job === jobId && b.step === stepId)) {
-          store.markEscalated(feature.id, "The daemon restarted during publication. The remote result is unknown.")
+          const current = store.correctionIdentity(feature.id)
+          if (current) store.stopPublication(feature.id, active.id, current.revision)
           return
         }
         // A running action run with no tracked execution and no pending
