@@ -280,6 +280,8 @@ export interface StepRuntime {
 // ---------------------------------------------------------------------------
 
 export type PipelineEvent =
+  | { readonly kind: "publication.failed_check"; readonly jobId: string; readonly stepId: string;
+      readonly gate: { job: string; step: string; outcome: string }; readonly reason: string }
   | { readonly kind: "feature.start" }
   /** A step finished its work. `outcome` selects the route from the step's
    *  `outcomes` map (default `"done"`); `outputs` are the step's named

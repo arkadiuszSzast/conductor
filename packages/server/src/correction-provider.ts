@@ -6,6 +6,7 @@ import type { WorkflowSnapshot } from "./workflow-registry.ts"
 
 interface Provider { path: string; digest: string; timeoutMs: number }
 interface Policy {
+  repair?: { job: string; step: string; outcome: string }
   version: 1
   project: string
   workflowDigest: string
@@ -73,6 +74,12 @@ export class CorrectionProviders {
         policy: Policy; proof: import("./correction-trust.ts").Signature
       }
       const digest = contentDigest(policy)
+      if (policy.repair !== undefined) {
+        const { job, step, outcome } = policy.repair
+        const gate = snapshot.workflow.jobs[job]?.steps.find(s => s.id === step)
+        const route = gate?.outcomes[outcome]
+        if (!gate || gate.type === "human" || route?.kind !== "rerun" || route.target.scope !== "jobs") return null
+      }
       if (policy.version !== 1 || policy.project !== snapshot.projectDir || !snapshot.workflowDigest ||
           policy.workflowDigest !== snapshot.workflowDigest || (pinned !== undefined && pinned !== digest) ||
           !this.trust.verifyDocument("policy", policy.project, policy, proof) || !unique(policy.restart) ||
@@ -107,6 +114,11 @@ export class CorrectionProviders {
   }
 
   async verify(policy: Policy, request: EvidenceRequest): Promise<string[] | null> {
+    const result = await this.evaluate(policy, request)
+    return result?.failed.length === 0 ? result.records : null
+  }
+
+  async evaluate(policy: Policy, request: EvidenceRequest) {
     try {
       const { feature, contract, revision, scenarios, project } = request.decision.request
       if (project !== policy.project || !text(request.runId) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.candidate) ||
@@ -117,17 +129,19 @@ export class CorrectionProviders {
       const result = await this.invoke(policy.evidence, request)
       if (result.version !== 1 || !Array.isArray(result.results)) return null
       const records: string[] = []
+      const failed: Scenario[] = []
       for (const row of result.results) {
         const id = canonical(row.scenario)
         if (!remaining.delete(id) || row.feature !== feature || row.contract !== contract || row.revision !== revision ||
-            row.candidate !== request.candidate || row.runId !== request.runId || !text(row.assertion) || row.outcome !== "pass" ||
+            row.candidate !== request.candidate || row.runId !== request.runId || !text(row.assertion) || !["pass", "fail"].includes(row.outcome) ||
             (clarified.has(id) && row.value !== request.decision.value) || !text(row.artifact)) return null
         const { artifact, ...record } = row
         const bytes = Buffer.from(artifact, "base64")
         if (!bytes.length || bytes.toString("base64") !== artifact || hash(bytes) !== row.digest) return null
         records.push(canonical(record))
+        if (row.outcome === "fail") failed.push(row.scenario)
       }
-      return remaining.size ? null : records
+      return remaining.size ? null : { records, failed }
     } catch { return null }
   }
 }

@@ -6,6 +6,7 @@ const results = scenarios.map(scenario => {
   return { feature, contract, revision, scenario, runId, candidate, assertion: "matches", outcome: "pass",
     value: decision.value, artifact: bytes.toString("base64"), digest: createHash("sha256").update(bytes).digest("hex") }
 })
+if (decision.request.reference === "missing-behavior") results[0].outcome = "fail"
 switch (runId) {
   case "timeout": await Bun.sleep(2000); break
   case "malformed": console.log("{"); process.exit(0)

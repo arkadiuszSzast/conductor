@@ -48,6 +48,21 @@ export function interpret(
     return noopTransition("corrected delivery escalated")
   }
   switch (event.kind) {
+    case "publication.failed_check": {
+      const { gate, jobId, stepId } = event
+      if (!state.clarified || state.status !== "running" || state.jobs[jobId]?.currentStep !== stepId) return noopTransition("stale publication check")
+      const job = findJob(workflow, gate.job)
+      const step = job && findStep(job, gate.step)
+      const route = step?.outcomes[gate.outcome]
+      if (!step || step.type === "human" || route?.kind !== "rerun" || route.target.scope !== "jobs" ||
+          state.jobs[gate.job]?.steps[gate.step]?.status !== "succeeded" ||
+          !computeRerunClosure([gate.job], workflow).has(jobId) ||
+          !computeRerunClosure(route.target.jobIds, workflow).has(gate.job)) {
+        return buildTransition([{ kind: "escalate", reason: "No verified correction route" }], { status: "escalated" })
+      }
+      const next = onRerun(workflow, state, gate.job, gate.step, route.target, event.reason, {})
+      return next.feedback ? { ...next, feedback: { jobs: {}, message: event.reason } } : next
+    }
     case "feature.start":     return onStart(workflow)
     case "step.completed":    return onCompleted(workflow, state, event.jobId, event.stepId, event.outcome ?? DEFAULT_OUTCOME, event.outputs)
     case "step.failed":       return onFailed(workflow, state, event.jobId, event.stepId, event.reason)

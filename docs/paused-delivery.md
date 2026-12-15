@@ -55,6 +55,8 @@ The host must supply the same trusted environment to the API and engine. It must
 
 The verifier must return fresh evidence for every approved scenario on each publication attempt. Each record binds the feature, contract, decision revision, candidate SHA, verification ID, scenario, assertion, result and artifact digest. The daemon checks the artifact bytes and the clarified value. A changed commit requires new evidence.
 
+For a failed check before the first push, the optional `repair` field selects an existing review route. Set `job`, `step` and `outcome` to identify a job rerun. The daemon uses the remaining rounds of that route. Missing or invalid evidence cannot authorize a repair.
+
 ## Refusals
 
 `unauthorized` (401) indicates missing authority or a disabled interface. `invalid_json` (400) indicates an invalid request body. These conflicts return HTTP 409:

@@ -10,7 +10,7 @@ import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
 import { featureState, jobRuntime } from "../core/testing.ts"
-import { actionStep, job, workflow } from "../core/testing.ts"
+import { actionStep, commandStep, job, rerunJobs, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -74,7 +74,7 @@ test("scope binds the authenticated operation, target, request, expiry and paylo
   expect(check()).toBeNull()
 })
 
-test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
+function fixture() {
   const { dir, trust, install } = setup()
   const signer = key("admin", "policy")
   install(signer.entry)
@@ -97,6 +97,71 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   const file = join(dir, "policy.json")
   const providers = new CorrectionProviders(trust, realProcessRunner, [])
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
+  return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
+}
+
+test("the engine repairs a verified failure once in the same delivery and escalates the next failure", async () => {
+  const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
+  const caller = key("correct", "correct")
+  install(signer.entry, caller.entry)
+  const flow = { ...snapshot, workflow: workflow({
+    edit: job([commandStep("edit", ["edit"])]),
+    review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
+    work: job([step], ["review"]),
+  }, {}) }
+  save({ ...policy, restart: ["edit"], repair: { job: "review", step: "review", outcome: "reject" } })
+  const db = new Database(join(dir, "repair.db"))
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated,workflow_digest)
+      VALUES('f','local','p','test','test',?,'paused',1,1,?)`, [JSON.stringify(state), workflowDigest])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('q','p','local',7,'running','f',1,1)`)
+    const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+    const contract = "c".repeat(64)
+    const decision = { version: 1, project: "p", feature: "f", queue: "q", contract, scenarios, reference: "missing-behavior", revision: 1 }
+    let head = "a".repeat(40)
+    const commands: string[] = []
+    let publications = 0
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, workflow: () => ({ state: "valid", snapshot: flow }),
+      exclusive: (_, work) => work(), publisher: { execute: async () => { publications++; return { ok: true, outputs: {} } } },
+      inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios, clean: true, stopped: true, unpublished: true,
+        isolated: true, remote: "absent", head, publication: { reviewedHead: head, archiveMatches: true, remoteHead: null, base: "main", pr: null } }) }
+    const submit = (items: typeof scenarios) => {
+      const payload = { revision: 0, head, decision: { ...decision, scenarios: items } }
+      const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
+      return correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })
+    }
+    expect(await submit([{ ...scenarios[0]!, requirement: "new" }])).toBe("scope_revision_required")
+    expect(store.getFeature("f")?.status).toBe("paused")
+    expect(await submit(scenarios)).toBe("accepted")
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+      log: { log: () => {} }, process: { exec: async () => { throw new Error("Unexpected process") }, shell: async command => {
+        commands.push(command)
+        if (command === "edit") head = (commands.length === 1 ? "b" : "c").repeat(40)
+        return { code: 0, stdout: "", stderr: "", output: "" }
+      } }, actions: { execute: async () => { publications++; return { ok: false, error: "Unexpected ordinary action" } } },
+      sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
+        status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    await engine.reconcile()
+    await engine.settleActions()
+    await engine.resume("f")
+    await engine.reconcile()
+    expect(commands).toEqual(["edit", "review", "edit", "review"])
+    expect(publications).toBe(0)
+    expect(store.getFeature("f")?.status).toBe("escalated")
+    expect(db.query("SELECT DISTINCT candidate FROM correction_evidence ORDER BY candidate").all()).toEqual([
+      { candidate: "b".repeat(40) }, { candidate: "c".repeat(40) },
+    ])
+    expect(store.getTransitions("f").filter(t => t.decisions.some(d => d.kind === "escalate"))).toHaveLength(1)
+    expect(db.query("SELECT feature_id, position FROM change_queue_entry").all()).toEqual([{ feature_id: "f", position: 7 }])
+  } finally { db.close() }
+})
+
+test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {
+  const { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
   expect(providers.load(file, snapshot)).toBeNull()
   save({ ...policy, boundaries: [] })
   expect(providers.load(file, snapshot)).toBeNull()

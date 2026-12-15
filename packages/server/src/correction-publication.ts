@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { ActionRunContext } from "@conductor/core"
+import type { ActionRunContext, PipelineEvent } from "@conductor/core"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import type { CorrectionEnvironment } from "./correction.ts"
 import { canonical, contentDigest } from "./correction-trust.ts"
@@ -7,7 +7,8 @@ import type { Store } from "./store.ts"
 import { actionBindingsForReconciler, type ResolvedActionBinding } from "./workflow-reservation.ts"
 
 export async function publishCorrected(store: Store, env: CorrectionEnvironment, runId: string,
-  binding: ResolvedActionBinding, ctx: ActionRunContext): Promise<ActionHostExecuteResult | null> {
+  binding: ResolvedActionBinding, ctx: ActionRunContext): Promise<ActionHostExecuteResult | null |
+    { ok: "repair"; revision: number; event: Extract<PipelineEvent, { kind: "publication.failed_check" }> }> {
   const { featureId, jobId, stepId, inputs } = ctx
   return env.exclusive(featureId, async () => {
     const receipt = store.clarification(featureId)
@@ -41,14 +42,20 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     const check = async () => canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) === canonical(decision)
     if (!await check()) return null
     const verification = randomUUID()
-    const records = await env.providers.verify(loaded.policy, { version: 1, runId: verification, candidate: proof.head,
+    const evidence = await env.providers.evaluate(loaded.policy, { version: 1, runId: verification, candidate: proof.head,
       decision, scenarios: proof.scenarios })
-    if (!records || !await check()) return null
+    if (!evidence || !await check()) return null
     const latest = await env.inspect(state)
     const registered = env.workflow(project)
     if (!latest || canonical(latest) !== observed || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
         !env.providers.load(env.policyPath, registered.snapshot, policyDigest) ||
-        !store.recordPublicationEvidence(featureId, revision, runId, verification, proof.head, records)) return null
+        !store.recordPublicationEvidence(featureId, revision, runId, verification, proof.head, evidence.records)) return null
+    if (evidence.failed.length) {
+      const gate = loaded.policy.repair
+      if (!gate || boundary.operation !== "push" || proof.remote !== "absent" || !proof.unpublished || state.pr !== null) return null
+      return { ok: "repair" as const, revision, event: { kind: "publication.failed_check" as const, jobId, stepId, gate,
+        reason: `Fix these failed scenarios without changing the approved contract: ${canonical(evidence.failed)}` } }
+    }
     return publisher.execute(binding, { ...ctx, verifiedHead: proof.head })
   })
 }

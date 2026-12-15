@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { migrations, runMigrations } from "./src/migrations.ts"
 import { interpret, planCorrection, type PipelineEvent } from "@conductor/core"
-import { rerunJobs } from "../core/testing.ts"
+import { actionStep, rerunJobs } from "../core/testing.ts"
 import { backoff, commandStep, featureState, humanStep, job, jobRuntime, workflow } from "../core/testing.ts"
 import { applyPatch } from "./src/state.ts"
 import { Store, type VerifiedCorrection } from "./src/store.ts"
@@ -80,6 +80,33 @@ test("one remaining fix repeats the human gate and exhaustion cannot restart wor
   expect(send({ kind: "human.resumed" })).toEqual(["noop"])
   expect(state.status).toBe("escalated")
   expect(planCorrection(flow, { ...state, status: "paused" }, ["work"])).toBeNull()
+})
+
+test("failed behavior consumes the existing gate allowance and repeats dependent approvals", () => {
+  const flow = workflow({ ...graph.jobs,
+    review: job([commandStep("check", ["check"], { outcomes: { reject: rerunJobs(["work"], 2), pass: { kind: "next" } } })], ["approval"]),
+    publish: job([actionStep("push", "git/push@v1")], ["review"]),
+  }, {})
+  const initial = { ...paused, jobs: { ...paused.jobs, review: jobRuntime({ reruns: { check: 1 } }) } }
+  let state = applyPatch(initial, planCorrection(flow, initial, ["work"])!.patch)
+  function send(event: PipelineEvent) {
+    const result = interpret(flow, state, event)
+    state = applyPatch(state, result.patch)
+    return result.decisions.map(d => d.kind)
+  }
+  const failure = { kind: "publication.failed_check", jobId: "publish", stepId: "push",
+    reason: "Running action missing", gate: { job: "review", step: "check", outcome: "reject" } } as const
+  for (const round of [1, 2]) {
+    expect(send({ kind: "step.completed", jobId: "work", stepId: "edit" })).toContain("wait_human")
+    send({ kind: "step.completed", jobId: "approval", stepId: "approve" })
+    send({ kind: "step.completed", jobId: "review", stepId: "check", outcome: "pass" })
+    expect(state.jobs.publish?.currentStep).toBe("push")
+    expect(send(failure)).toEqual([round === 1 ? "execute_step" : "escalate"])
+    expect(state.jobs.review?.reruns.check).toBe(2)
+    expect(state.jobs.work?.attempts.edit).toBe(1)
+    expect(send(failure)).toEqual(["noop"])
+  }
+  expect(state.status).toBe("escalated")
 })
 
 test("a repeated human gate waits for a new human decision", () => {
