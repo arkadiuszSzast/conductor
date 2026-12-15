@@ -470,15 +470,18 @@ export class ManagedSessions implements SessionClient {
    * `cleanupAttested` acknowledgement rather than a false attestation.
    */
   async cleanupRun(runId: string, sessionId: string | null): Promise<"confirmed_terminated" | "unconfirmed"> {
-    const session = (sessionId ? this.sessions.get(sessionId) : undefined)
-      ?? [...this.sessions.values()].find(candidate => candidate.runId === runId)
-    if (!session) {
+    const matches = [...this.sessions.entries()].filter(([, candidate]) => candidate.runId === runId)
+    if (matches.length > 1 || (sessionId !== null && matches[0]?.[0] !== sessionId)) return "unconfirmed"
+    const match = matches[0]
+    if (!match) {
       const evidence = await (this.terminatedWithoutSession.get(runId) ?? "unconfirmed")
       this.terminatedWithoutSession.delete(runId)
       return evidence
     }
-    await this.abort(sessionId ?? [...this.sessions.entries()].find(([, value]) => value === session)![0])
-    return session.reservation.processHandle.groupAbsent?.() === true ? "confirmed_terminated" : "unconfirmed"
+    const [id, session] = match
+    await this.abort(id)
+    return session.reservation.revoked && !this.reservations.has(session.reservation.id) &&
+      session.reservation.processHandle.groupAbsent?.() === true ? "confirmed_terminated" : "unconfirmed"
   }
 
   async stop(): Promise<void> {

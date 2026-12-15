@@ -772,6 +772,9 @@ describe("3.5: bounded cancel/TERM/KILL cleanup", () => {
     if (!prepared.ok) throw new Error("prepare failed")
     const created = await sessions.createSession({ title: "t", runId: "run", directory: "/tmp", reservationId: prepared.reservationId })
 
+    expect(await sessions.cleanupRun("another-run", created.id)).toBe("unconfirmed")
+    expect(await sessions.cleanupRun("run", "stale-session")).toBe("unconfirmed")
+    expect(signalled).toEqual([])
     const evidence = await sessions.cleanupRun("run", created.id)
     expect(evidence).toBe("unconfirmed")
     // Both TERM and the KILL escalation were actually attempted — this
