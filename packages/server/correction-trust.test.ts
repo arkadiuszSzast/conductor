@@ -9,6 +9,7 @@ import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
 import { Engine } from "./src/engine.ts"
 import { realAcpProcessSpawner } from "./src/acp/process.ts"
+import { issueRunCredential, verifyRunCredential } from "./src/run-auth.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
@@ -658,9 +659,14 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     const { id } = store.createFeature({ projectDir: "p", title: "test", slug: "test", workflow: "test" })
     const runId = store.insertRun({ featureId: id, jobId: "work", stepId: "edit", attempt: 1, stepType: "agent" })
     store.bindRunnerTransport({ runId, directory: "p", transport: "opencode", daemonGeneration: 1 })
+    const attempt = { runId, attempt: 1, processGeneration: 0, nowMs: 1 }
+    const issued = issueRunCredential(store, attempt)
+    expect(verifyRunCredential(store, issued.token, 2).ok).toBe(true)
     const op = store.claimOperation({ runId, kind: "prompt", logicalKey: runId, payloadDigest: "test", ownerGeneration: 1 })
     expect(store.transitionOperationPhase(op.id, "prepared", "sending")).toBe(true)
     store.fenceRunnerExecution({ runId, jobId: "work", stepId: "edit", reasonCode: "startup_recovery", diagnostic: "unknown" }, () => undefined)
+    expect(verifyRunCredential(store, issued.token, Date.now())).toEqual({ ok: false, reason: "revoked" })
+    expect(() => issueRunCredential(store, attempt)).toThrow("no longer active")
     expect(store.hasOpenExecution(id)).toBe(true)
     store.setFeatureStatus(id, "paused")
     const revision = store.correctionIdentity(id)!.revision
@@ -690,9 +696,10 @@ test("cleanup requires an independent stop report and leaves the feature paused"
       exited = true
     }
     expect(handle.groupAbsent?.()).toBe(true)
-    const credential = store.issueCredential({ runId, attempt: 1, processGeneration: 0, tokenHash: "test", issuedAt: 0 })
+    // Simulate incomplete revocation on an older database.
+    db.run("UPDATE run_credential SET revoked_at=NULL, revocation_reason=NULL WHERE id=?", [issued.record.id])
     expect(await submit()).toBe("unsafe_state")
-    store.revokeCredential(credential.id, "test")
+    store.revokeCredential(issued.record.id, "test")
     db.run(`INSERT INTO resource_wait(id,feature_id,job_id,step_id,reason,status,first_observed_at,latest_observed_at,deadline_at,time_created,time_updated)
       VALUES('held',?,'work','edit','runner_unavailable','claimed',1,1,100,1,1)`, [id])
     expect(await submit()).toBe("unsafe_state")
@@ -702,6 +709,7 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     expect(store.getPendingRunAction(id)?.runId).toBe(runId)
     expect(await submit()).toBe("accepted")
     expect(store.getPendingRunAction(id)).toBeNull()
+    expect(() => issueRunCredential(store, attempt)).toThrow("no longer active")
     expect(store.concludeRun(runId, "succeeded", {}, { kind: "step.completed", jobId: "work", stepId: "edit" },
       { decisions: [{ kind: "finish" }], patch: { status: "done" } }).claimed).toBe(false)
     expect(store.getFence(runId)?.cleanupState).toBe("confirmed_terminated")

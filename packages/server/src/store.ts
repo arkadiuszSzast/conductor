@@ -3037,11 +3037,13 @@ export class Store implements RunnerSafetyStore {
     readonly expiresAt?: number
   }): RunCredentialRecord {
     const id = randomUUID()
-    this.db.run(
+    const issued = this.db.run(
       `INSERT INTO run_credential (id, run_id, attempt, process_generation, token_hash, issued_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [id, input.runId, input.attempt, input.processGeneration, input.tokenHash, input.issuedAt, input.expiresAt ?? null],
+       SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM run WHERE id=? AND status='running' AND attempt=?)`,
+      [id, input.runId, input.attempt, input.processGeneration, input.tokenHash, input.issuedAt, input.expiresAt ?? null,
+        input.runId, input.attempt],
     )
+    if (issued.changes !== 1) throw new Error("The attempt is no longer active.")
     return {
       id, runId: input.runId, attempt: input.attempt, processGeneration: input.processGeneration,
       tokenHash: input.tokenHash, issuedAt: input.issuedAt, expiresAt: input.expiresAt ?? null,
