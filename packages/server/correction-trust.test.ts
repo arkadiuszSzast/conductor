@@ -7,6 +7,7 @@ import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.t
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
+import { correctionLock } from "./src/correction-lock.ts"
 import { Engine } from "./src/engine.ts"
 import { realAcpProcessSpawner } from "./src/acp/process.ts"
 import { issueRunCredential, verifyRunCredential } from "./src/run-auth.ts"
@@ -83,6 +84,20 @@ test("scope binds the authenticated operation, target, request, expiry and paylo
   expect(trust.authorize(request, next.proof(message), 10000, "operator")).not.toBeNull()
   install(first.entry, { ...first.entry, id: "other", operation: "policy" })
   expect(check()).toBeNull()
+})
+
+test("independent locks refuse concurrent work on one feature and release on failure", async () => {
+  const { dir } = setup()
+  const first = correctionLock(dir)
+  const second = correctionLock(dir)
+  let calls = 0
+  const work = async () => ++calls
+  await expect(first("f", async () => {
+    await expect(second("f", work)).rejects.toThrow()
+    expect(await second("other", work)).toBe(1)
+    throw new Error("interrupted")
+  })).rejects.toThrow("interrupted")
+  expect(await second("f", work)).toBe(2)
 })
 
 function fixture() {
@@ -520,7 +535,7 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     const local: DeliveryProof = { contract: request.contract, queue: "q", scenarios, reserved: scenarios,
       clean: true, stopped: true, unpublished: true, isolated: true, remote: "absent", head: input.candidate }
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1,
-      workflow: () => ({ state: "valid", snapshot }), inspect: async () => local, exclusive: (_, work) => work() }
+      workflow: () => ({ state: "valid", snapshot }), inspect: async () => local, exclusive: correctionLock(dir) }
     const submit = (id: string, d = request, connection = store) => {
       const payload = { decision: d, head: input.candidate, revision: 0 }
       const proof = caller.proof({ feature: "f", requestId: id, expiresAt: 100, payloadDigest: contentDigest(payload) })
@@ -706,7 +721,7 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     const proof = operator.proof({ feature: id, requestId: "cleanup", expiresAt: 100, payloadDigest: contentDigest(payload) })
     const env: CorrectionEnvironment = { trust, providers: new CorrectionProviders(trust, fixtureExecutor, []),
       policyPath: "", workflow: () => ({ state: "unregistered" }), inspect: async () => null,
-      now: () => 1, exclusive: (_, work) => work() }
+      now: () => 1, exclusive: correctionLock(dir) }
     const submit = () => cleanup(store, env, id, { payload, proof, expiresAt: 100, requestId: "cleanup" })
     expect(await submit()).toBe("unsafe_state")
     env.termination = async target => ({ ...target, attempt: 2, attemptStopped: true, groupStopped: true,
