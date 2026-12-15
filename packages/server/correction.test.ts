@@ -196,6 +196,17 @@ test("the receipt, retry cancellation, intent and transition commit together exa
     expect(store.claimRun(target, revision)).toBeTruthy()
     expect(reopened.claimRun(target, revision)).toBeNull()
     expect(reopened.listRuns(id)).toHaveLength(1)
+    const parallel = reopened.getFeature(id)!
+    const jobs = { ...parallel.jobs, ship: jobRuntime({ status: "running", currentStep: "push",
+      steps: { push: { status: "running", outputs: {} } } }) }
+    db.run("UPDATE feature SET state=? WHERE id=?", [JSON.stringify({ ...parallel, jobs }), id])
+    const push = { featureId: id, jobId: "ship", stepId: "push", stepType: "action" as const, attempt: 1 }
+    const current = reopened.correctionIdentity(id)!.revision
+    expect(store.claimRun(push, current)).toBeNull()
+    store.finishRun(store.getActiveRun(id)!.id, "succeeded", {})
+    expect(store.claimRun(push, current)).toBeTruthy()
+    expect(reopened.claimRun(target, current)).toBeNull()
+    expect(reopened.listActiveRuns(id).map(run => run.stepId)).toEqual(["push"])
     expect(db.query("SELECT dispatch_intent FROM feature_clarification").get()).toEqual({
       dispatch_intent: JSON.stringify([{ kind: "execute_step", jobId: "work", stepId: "edit" }]),
     })

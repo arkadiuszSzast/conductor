@@ -1911,6 +1911,15 @@ export class Store implements RunnerSafetyStore {
             job?.status !== "running" || job.currentStep !== input.stepId || job.steps[input.stepId]?.status !== "running" ||
             this.getActiveRunForStep(input.featureId, input.jobId, input.stepId) ||
             this.hasUnresolvedRunnerFence(input.featureId, input.jobId, input.stepId)) return false
+        // Hold the publication boundary from the run claim through its conclusion, including after restart.
+        const receipt = this.clarification(input.featureId)
+        if (!receipt) return false
+        const publishes = (target: { jobId: string; stepId: string }) =>
+          receipt.publication.some(b => b.job === target.jobId && b.step === target.stepId)
+        const active = this.listActiveRuns(input.featureId)
+        if (publishes(input)) {
+          if (input.stepType !== "action" || active.length || this.hasUnresolvedRunnerFence(input.featureId)) return false
+        } else if (active.some(publishes)) return false
       }
       // Snapshot the feature's CURRENT cumulative `paused_ms` at
       // dispatch time — the streak-anchor baseline a first attempt's
