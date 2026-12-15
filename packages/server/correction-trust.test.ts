@@ -146,7 +146,8 @@ test("the engine repairs a verified failure once in the same delivery and escala
     expect(await correct(store, env, "f", body)).toBe("duplicate")
     expect(store.correctionIntent("f")).toHaveLength(1)
     expect(store.listRuns("f")).toHaveLength(0)
-    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+    let now = Date.now()
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: () => now },
       log: { log: () => {} }, process: { exec: async () => { throw new Error("Unexpected process") }, shell: async command => {
         commands.push(command)
         if (command === "edit") head = (commands.length === 1 ? "b" : "c").repeat(40)
@@ -154,6 +155,18 @@ test("the engine repairs a verified failure once in the same delivery and escala
       } }, actions: { execute: async () => { publications++; return { ok: false, error: "Unexpected ordinary action" } } },
       sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
         status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    const retry = store.scheduleRetry({ featureId: "f", jobId: "edit", stepId: "edit", attempts: 1,
+      startedAt: now, nextAttemptAt: now + 60000, delayMs: 60000, scheduleSource: "backoff",
+      maxAttempts: 3, maxElapsedMs: 600000, failure: { class: "transient_upstream", diagnostic: "503", source: "command" } })!
+    await engine.reconcile()
+    await engine.settleActions()
+    expect(commands).toEqual([])
+    expect(store.correctionIntent("f")).toEqual([])
+    now += 59999
+    await engine.reconcile()
+    expect(commands).toEqual([])
+    expect(store.getOpenRetryEpisode("f", "edit", "edit")?.id).toBe(retry.id)
+    now++
     await engine.reconcile()
     await engine.settleActions()
     expect(store.correctionIntent("f")).toEqual([])

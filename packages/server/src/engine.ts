@@ -2398,7 +2398,13 @@ export class Engine {
 
     const intent = store.correctionIntent(input.id)
     if (intent.length) {
-      await this.dispatchDecisions(input.id, snapshot, intent)
+      // A retry or resource wait can commit before the original intent is cleared.
+      for (const decision of intent) {
+        if (decision.kind === "execute_step" &&
+            (store.getOpenRetryEpisode(input.id, decision.jobId, decision.stepId) ||
+             store.getOpenResourceWait(input.id, decision.jobId, decision.stepId))) continue
+        await this.actDecision(input.id, snapshot, decision)
+      }
       const state = store.getFeature(input.id)
       if (!state || state.status === "paused") return
       for (const decision of intent) {
