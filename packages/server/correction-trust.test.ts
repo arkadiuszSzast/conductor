@@ -130,14 +130,22 @@ test("the engine repairs a verified failure once in the same delivery and escala
       exclusive: (_, work) => work(), publisher: { execute: async () => { publications++; return { ok: true, outputs: {} } } },
       inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios, clean: true, stopped: true, unpublished: true,
         isolated: true, remote: "absent", head, publication: { reviewedHead: head, archiveMatches: true, remoteHead: null, base: "main", pr: null } }) }
-    const submit = (items: typeof scenarios) => {
+    const signed = (items: typeof scenarios) => {
       const payload = { revision: 0, head, decision: { ...decision, scenarios: items } }
       const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
-      return correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })
+      return { payload, proof, expiresAt: 100, requestId: "once" }
     }
-    expect(await submit([{ ...scenarios[0]!, requirement: "new" }])).toBe("scope_revision_required")
+    expect(await correct(store, env, "f", signed([{ ...scenarios[0]!, requirement: "new" }]))).toBe("scope_revision_required")
     expect(store.getFeature("f")?.status).toBe("paused")
-    expect(await submit(scenarios)).toBe("accepted")
+    const body = signed(scenarios)
+    const child = await realProcessRunner.exec([process.execPath, join(import.meta.dir, "test/correction/accept.ts")], {
+      cwd: dir, exactEnv: true, timeoutMs: 3000, stdin: JSON.stringify({ flow, inspection: await env.inspect(state), body }),
+    })
+    expect(child.code).toBe(0)
+    expect(child.stdout.trim()).toBe("accepted")
+    expect(await correct(store, env, "f", body)).toBe("duplicate")
+    expect(store.correctionIntent("f")).toHaveLength(1)
+    expect(store.listRuns("f")).toHaveLength(0)
     const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
       log: { log: () => {} }, process: { exec: async () => { throw new Error("Unexpected process") }, shell: async command => {
         commands.push(command)
@@ -148,6 +156,7 @@ test("the engine repairs a verified failure once in the same delivery and escala
         status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
     await engine.reconcile()
     await engine.settleActions()
+    expect(store.correctionIntent("f")).toEqual([])
     await engine.resume("f")
     await engine.reconcile()
     expect(commands).toEqual(["edit", "review", "edit", "review"])
