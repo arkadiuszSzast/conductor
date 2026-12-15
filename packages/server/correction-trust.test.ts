@@ -388,8 +388,10 @@ test -z "\${GH_TOKEN-}"
 
 test("each service checks the role, local program and request before execution", async () => {
   const { trust, policy, snapshot, save, file, providers } = fixture()
-  const decision = new ProviderService("decision", policy.decision, trust, realProcessRunner)
-  const evidence = new ProviderService("evidence", policy.evidence, trust, realProcessRunner)
+  let executions = 0
+  const unexpected = { ...realProcessRunner, exec: async () => { executions++; throw new Error("Unexpected execution") } }
+  const decision = new ProviderService("decision", policy.decision, trust, unexpected)
+  const evidence = new ProviderService("evidence", policy.evidence, trust, unexpected)
   save(policy)
   const loaded = providers.load(file, snapshot)!.policy
   const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
@@ -403,8 +405,66 @@ test("each service checks the role, local program and request before execution",
   await expect(evidence.handle("evidence", policy.decision.digest, canonical(input))).rejects.toThrow("Unverified")
   await expect(evidence.handle("evidence", policy.evidence.digest, canonical(request))).rejects.toThrow("Invalid")
   await expect(decision.handle("decision", policy.decision.digest, canonical({ ...request, path: "other" }))).rejects.toThrow("Invalid")
+  for (const bad of [canonical(request) + "\n", canonical({ ...request, revision: 0 }),
+    canonical({ ...request, scenarios: [...scenarios, ...scenarios] }), canonical({ ...request, scenarios: [null] }),
+    canonical({ ...request, scenarios: [{ ...scenarios[0], account: "other" }] })]) {
+    await expect(decision.handle("decision", policy.decision.digest, bad)).rejects.toThrow("Invalid")
+  }
+  for (const bad of [{ ...input, candidate: "main" }, { ...input, decision: { ...verified, path: "other" } },
+    { ...input, decision: { ...verified, request: { ...request, contract: "" } } },
+    { ...input, scenarios: [{ ...scenarios[0], scenario: "unrelated" }] }]) {
+    await expect(evidence.handle("evidence", policy.evidence.digest, canonical(bad))).rejects.toThrow("Invalid")
+  }
   writeFileSync(policy.evidence.path, "changed")
   await expect(evidence.handle("evidence", policy.evidence.digest, canonical(input))).rejects.toThrow("Unverified")
+  expect(executions).toBe(0)
+})
+
+test("the pinned client routes to separate service processes and refuses a missing or mismatched service", async () => {
+  const { dir, trust, policy, snapshot, save, file } = fixture()
+  const script = (name: string, code: string) => {
+    const path = join(dir, name + ".ts")
+    const bytes = `#!${process.execPath}\n${code}`
+    writeFileSync(path, bytes, { mode: 0o700 })
+    return { path, digest: createHash("sha256").update(bytes).digest("hex") }
+  }
+  const runner = JSON.stringify(join(import.meta.dir, "src/process.ts"))
+  for (const role of ["decision", "evidence"] as const) {
+    script(role, `
+      import { ProviderService } from ${JSON.stringify(join(import.meta.dir, "src/correction-provider.ts"))}
+      import { FixtureTrust } from ${JSON.stringify(join(import.meta.dir, "test/correction/fixture-trust.ts"))}
+      import { realProcessRunner } from ${runner}
+      const service = new ProviderService("${role}", ${JSON.stringify(policy[role])}, new FixtureTrust(import.meta.dir), realProcessRunner)
+      const result = await service.handle(process.argv[2], process.argv[3], await Bun.stdin.text())
+      console.log(result.stdout)
+      process.exitCode = result.code
+    `)
+    policy[role].timeoutMs = 3000
+  }
+  const client = script("client", `
+    import { realProcessRunner } from ${runner}
+    const [role, digest] = process.argv.slice(2)
+    const path = role === "decision" ? "decision.ts" : "evidence.ts"
+    const result = await realProcessRunner.exec([import.meta.dir + "/" + path, role, digest], {
+      cwd: import.meta.dir, exactEnv: true, env: { LANG: "C" }, stdin: await Bun.stdin.text(), timeoutMs: 2000 })
+    console.log(result.stdout)
+    process.exitCode = result.code
+  `)
+  const providers = new CorrectionProviders(trust, new ProviderClient(trust, realProcessRunner, client), [])
+  save(policy)
+  const loaded = providers.load(file, snapshot)!.policy
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  const request = { version: 1 as const, project: "p", feature: "f", queue: "q", contract: "c".repeat(64),
+    scenarios, reference: "ok", revision: 1 }
+  const decision = await providers.resolve(loaded, request, true)
+  expect(decision?.value).toBe("approved")
+  const input = { version: 1 as const, runId: "fresh", candidate: "a".repeat(40), decision: decision!, scenarios }
+  expect(await providers.verify(loaded, input)).toHaveLength(1)
+  expect(await providers.evaluate(loaded, { ...input, runId: "error" })).toBeNull()
+  writeFileSync(join(dir, "evidence.ts"), readFileSync(join(dir, "decision.ts")))
+  expect(await providers.evaluate(loaded, input)).toBeNull()
+  rmSync(join(dir, "decision.ts"))
+  expect(await providers.resolve(loaded, request, true)).toBeNull()
 })
 
 test("signed policy and isolated providers reject incomplete, failed and stale checks", async () => {

@@ -2,6 +2,7 @@ import type { FeatureState } from "@conductor/core"
 import { canonical, contentDigest, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import type { CorrectionProviders, DecisionRequest, Scenario } from "./correction-provider.ts"
+import { validDecisionRequest, validScenario } from "./correction-provider.ts"
 import type { Store } from "./store.ts"
 import type { WorkflowStatus } from "./workflow-registry.ts"
 
@@ -106,10 +107,6 @@ interface Payload {
 const nonempty = (v: unknown) => typeof v === "string" && v.trim().length > 0
 const fields = (v: object, names: string) => Object.keys(v).sort().join(" ") === names
 
-function validScenario(s: Scenario) {
-  return s && fields(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(nonempty)
-}
-
 export function scenarioDigest({ scenarios, reserved }: DeliveryProof) {
   return contentDigest({ scenarios, reserved })
 }
@@ -118,11 +115,7 @@ function valid(input: Payload, project: string, feature: string) {
   const { revision, head, decision: d } = input
   return fields(input, "decision head revision") && Number.isSafeInteger(revision) && revision >= 0 &&
     typeof head === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) &&
-    d && fields(d, "contract feature project queue reference revision scenarios version") && d.version === 1 &&
-    d.feature === feature && d.project === project && nonempty(d.queue) && nonempty(d.reference) &&
-    Number.isSafeInteger(d.revision) && d.revision > 0 && typeof d.contract === "string" && /^[a-f0-9]{64}$/.test(d.contract) &&
-    Array.isArray(d.scenarios) && d.scenarios.length > 0 && new Set(d.scenarios.map(canonical)).size === d.scenarios.length &&
-    d.scenarios.every(validScenario)
+    validDecisionRequest(d) && d.feature === feature && d.project === project
 }
 
 export async function correct(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>): Promise<Refusal | ReturnType<Store["acceptCorrection"]>["status"]> {

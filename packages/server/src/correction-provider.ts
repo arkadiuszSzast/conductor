@@ -23,10 +23,9 @@ export class ProviderService {
         !Number.isSafeInteger(installed.timeoutMs) || installed.timeoutMs < 1 || installed.timeoutMs > 300000 ||
         hash(this.trust.read(installed.path)) !== digest) throw new Error("Unverified provider request")
     const input = JSON.parse(stdin)
-    const fields = this.role === "decision" ? "contract feature project queue reference revision scenarios version" :
-      "candidate decision runId scenarios version"
-    if (input?.version !== 1 || Object.keys(input).sort().join(" ") !== fields || canonical(input) !== stdin ||
-        !Array.isArray(input.scenarios) || !input.scenarios.length) throw new Error("Invalid provider request")
+    if (canonical(input) !== stdin || !(this.role === "decision" ? validDecisionRequest(input) : validEvidenceRequest(input))) {
+      throw new Error("Invalid provider request")
+    }
     return this.process.exec([installed.path], { cwd: dirname(installed.path), exactEnv: true,
       env: { LANG: "C" }, stdin, timeoutMs: installed.timeoutMs })
   }
@@ -84,6 +83,34 @@ const text = (value: unknown): value is string => typeof value === "string" && v
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex")
 const unique = (values: string[]) => Array.isArray(values) && values.length > 0 && values.every(text) && new Set(values).size === values.length
 const actions = { push: "git/push", merge: "github/pr-merge", create: "github/pr-create" }
+
+function exact(value: object, keys: string) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    canonical(Object.keys(value).sort()) === canonical(keys.split(" "))
+}
+
+export function validScenario(s: Scenario) {
+  return exact(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(text)
+}
+
+function validScenarios(items: Scenario[]) {
+  return Array.isArray(items) && items.every(validScenario) && unique(items.map(canonical))
+}
+
+export function validDecisionRequest(d: DecisionRequest) {
+  return exact(d, "contract feature project queue reference revision scenarios version") && d.version === 1 &&
+    [d.feature, d.project, d.queue, d.reference].every(text) && Number.isSafeInteger(d.revision) && d.revision > 0 &&
+    text(d.contract) && /^[a-f0-9]{64}$/.test(d.contract) && validScenarios(d.scenarios)
+}
+
+function validEvidenceRequest(input: EvidenceRequest) {
+  if (!exact(input, "candidate decision runId scenarios version") || input.version !== 1 || !text(input.runId) ||
+      !text(input.candidate) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.candidate) || !validScenarios(input.scenarios)) return false
+  const d = input.decision
+  const known = new Set(input.scenarios.map(canonical))
+  return exact(d, "owner request value") && text(d.owner) && (d.value === null || text(d.value)) &&
+    validDecisionRequest(d.request) && d.request.scenarios.every(s => known.has(canonical(s)))
+}
 
 function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
   const declared = new Set<string>()
@@ -156,7 +183,7 @@ export class CorrectionProviders {
 
   async resolve(policy: Policy, request: DecisionRequest, reserved: boolean): Promise<Decision | null> {
     try {
-      if (request.project !== policy.project || !unique(request.scenarios.map(canonical))) return null
+      if (!validDecisionRequest(request) || request.project !== policy.project) return null
       const response = await this.invoke("decision", policy.decision, request)
       if (response.version !== 1 || canonical(request) !== canonical(response.request) || response.accepted !== true ||
           response.human !== true || !text(response.owner) || canonical(response.votes) !== canonical(policy.approvals.votes) ||
@@ -173,11 +200,9 @@ export class CorrectionProviders {
   async evaluate(policy: Policy, request: EvidenceRequest) {
     try {
       const { feature, contract, revision, scenarios, project } = request.decision.request
-      if (project !== policy.project || !text(request.runId) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.candidate) ||
-          !unique(request.scenarios.map(canonical))) return null
+      if (project !== policy.project || !validEvidenceRequest(request)) return null
       const remaining = new Set(request.scenarios.map(canonical))
       const clarified = new Set(scenarios.map(canonical))
-      if (!clarified.size || [...clarified].some(id => !remaining.has(id))) return null
       const result = await this.invoke("evidence", policy.evidence, request)
       if (result.version !== 1 || !Array.isArray(result.results)) return null
       const records: string[] = []
