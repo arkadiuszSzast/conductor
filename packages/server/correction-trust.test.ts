@@ -9,6 +9,7 @@ import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
 import { correctionLock } from "./src/correction-lock.ts"
 import { Engine } from "./src/engine.ts"
+import type { SessionClient } from "./src/ports.ts"
 import { realAcpProcessSpawner } from "./src/acp/process.ts"
 import { issueRunCredential, verifyRunCredential } from "./src/run-auth.ts"
 import { runMigrations } from "./src/migrations.ts"
@@ -132,7 +133,8 @@ function fixture() {
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
 
-test("answer delivery keeps the owner decision and pauses on revocation", async () => {
+for (const transport of ["native", "acp"] as const) for (const revoke of [true, false]) {
+test(`${transport} checks the decision before the ${revoke ? "initial prompt" : "answer"} and excludes old advice`, async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
   const caller = key("correct", "correct")
   install(signer.entry, caller.entry)
@@ -144,7 +146,8 @@ test("answer delivery keeps the owner decision and pauses on revocation", async 
   try {
     runMigrations(db)
     const store = new Store(db)
-    const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
+    const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree: "/test",
+      title: "Obsolete advice", sessionId: "old-parent" })
     db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated,workflow_digest)
       VALUES('f','local','p','test','test',?,'paused',1,1,?)`, [JSON.stringify(state), workflowDigest])
     db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
@@ -160,13 +163,38 @@ test("answer delivery keeps the owner decision and pauses on revocation", async 
     const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
     expect(await correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })).toBe("accepted")
     const prompts: string[] = []
-    let session = 0
+    const created: string[] = []
+    const sessions: SessionClient = {
+      prepare: async () => ({ ok: true, reservationId: "local", capabilities: { parentSessions: false, nonInferentialNotes: false, promptConfirmation: "submitted" } }),
+      ensureParentSession: async () => ({ id: "old-parent" }),
+      createSession: async input => {
+        created.push(JSON.stringify(input))
+        db.run("UPDATE run SET recover_notes='Obsolete advice' WHERE id=?", [input.runId!])
+        if (revoke) install(caller.entry)
+        return { id: "new" }
+      },
+      prompt: async input => { prompts.push(input.text) }, status: async () => "idle", abort: async () => {},
+      note: async () => {}, sessionExists: async () => true,
+    }
     const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
       log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected action") } },
-      sessions: { createSession: async () => ({ id: String(++session) }), prompt: async input => { prompts.push(input.text) },
-        status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
+      sessions, acpSessions: sessions, releaseAcpReservation: async () => {},
+      runners: transport === "native" ? undefined : { default: "native", projects: { p: "local" },
+        acp: { local: { command: "/usr/bin/true", args: [], allowedRoots: ["/test"], maxConcurrent: 1,
+          permissions: { allowKinds: [] }, bindings: { build: { mode: "build" } } } },
+        reportBridge: { command: "/usr/bin/true", args: [] } } })
     await engine.reconcile()
+    expect(created).toHaveLength(1)
+    expect(created[0]).not.toContain("old-parent")
+    expect(created[0]).not.toContain("Obsolete advice")
+    if (revoke) {
+      expect(prompts).toEqual([])
+      expect(store.listRuns("f")[0]?.status).toBe("uncertain")
+      return
+    }
     const runId = store.getActiveRun("f")!.id
+    expect(store.getRunById(runId)?.recoverNotes).toBe("Obsolete advice")
+    expect(prompts[0]).not.toContain("Obsolete advice")
     await engine.report({ runId, ask: "Which label?" })
     await engine.answer(runId, "Use another label")
     expect(prompts).toHaveLength(2)
@@ -180,6 +208,7 @@ test("answer delivery keeps the owner decision and pauses on revocation", async 
     expect(store.listAnswerDeliveries("f").some(d => d.notes === "Blue" && d.status === "pending")).toBe(true)
   } finally { db.close() }
 })
+}
 
 test("repair repeats human approval before push, create, update and merge with fresh evidence", async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()

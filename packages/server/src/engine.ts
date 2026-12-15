@@ -701,20 +701,21 @@ export class Engine {
     }
 
     if (route.transport === "acp" || route.transport === "opencode") {
-      await this.executeAgentManaged(route.transport, featureId, jobId, step, role, runId, attempt, directory, rendered.text + fixEvidence, reservationId!)
+      await this.executeAgentManaged(route.transport, featureId, jobId, step, role, runId, attempt, directory, rendered.text + fixEvidence, reservationId!, clarification ? snapshot : undefined)
       return
     }
 
     try {
-      let parentId = state.sessionId
+      const title = clarification ? featureId : state.title
+      let parentId = clarification ? null : state.sessionId
       let createdParent = false
       if (parentId && !(await sessions.sessionExists(parentId))) {
         log.log(`feature=${state.slug}: stored session ${parentId} is gone — creating a new one`)
         parentId = null
       }
-      if (!parentId) {
+      if (!parentId && !clarification) {
         const created = await sessions.createSession({
-          title: `[conductor] ${state.title}`,
+          title: `[conductor] ${title}`,
           directory,
         })
         parentId = created.id
@@ -723,9 +724,9 @@ export class Engine {
 
       const sessionId = (
         await sessions.createSession({
-          title: `[${role.agent}] ${state.title}${attempt > 1 ? ` (attempt ${attempt})` : ""}`,
+          title: `[${role.agent}] ${title}${attempt > 1 ? ` (attempt ${attempt})` : ""}`,
           directory,
-          parentID: parentId,
+          ...(parentId ? { parentID: parentId } : {}),
           // Optional runner hint so agent output can be attributed to this
           // run's log. The parent session (no run) is deliberately bare.
           runId,
@@ -742,9 +743,10 @@ export class Engine {
         log.log(`feature=${state.slug}: run ${runId} concluded before its session was ready — not prompting`)
         return
       }
-      if (createdParent) store.setFeatureFields(featureId, { sessionId: parentId })
+      if (createdParent && !clarification) store.setFeatureFields(featureId, { sessionId: parentId })
 
-      const recoverNotes = store.getRunById(runId)?.recoverNotes ?? null
+      if (clarification && !await this.initialPromptAllowed(featureId, snapshot, jobId, step, runId)) return
+      const recoverNotes = clarification ? null : store.getRunById(runId)?.recoverNotes ?? null
       const header =
         `[conductor] Job "${jobId}" step "${step.id}" (attempt ${attempt}) — run ${runId}.\n` +
         `When this step is complete you MUST report run_id="${runId}" and its outcome.\n\n` +
@@ -793,6 +795,13 @@ export class Engine {
     }
   }
 
+  private async initialPromptAllowed(featureId: string, snapshot: WorkflowSnapshot, job: string, step: AgentStep, runId: string) {
+    if (await this.checkCorrection(featureId, snapshot, job, step, runId)) return true
+    await this.fenceOrFail(featureId, runId, job, step.id, "cancellation_during_uncertain_write",
+      "Correction verification failed during session creation. No initial prompt was sent.")
+    return false
+  }
+
   /**
    * ACP execution path (D4/D5/D6/D7): prepare a bounded reservation,
    * create the session, submit the initial prompt through the durable
@@ -812,6 +821,7 @@ export class Engine {
     directory: string,
     promptText: string,
     reservationId: string,
+    correctedSnapshot: WorkflowSnapshot | undefined,
   ): Promise<void> {
     const { store, log } = this.deps
     const label = transport === "acp" ? "ACP" : "OpenCode"
@@ -831,7 +841,7 @@ export class Engine {
     const prepareResult = { ok: true as const, reservationId }
 
     let parentID: string | undefined
-    if (acpSessions.ensureParentSession) {
+    if (!correctedSnapshot && acpSessions.ensureParentSession) {
       const state = store.getFeature(featureId)
       try {
         parentID = (await acpSessions.ensureParentSession({
@@ -872,7 +882,8 @@ export class Engine {
       return
     }
 
-    const recoverNotes = store.getRunById(runId)?.recoverNotes ?? null
+    if (correctedSnapshot && !await this.initialPromptAllowed(featureId, correctedSnapshot, jobId, step, runId)) return
+    const recoverNotes = correctedSnapshot ? null : store.getRunById(runId)?.recoverNotes ?? null
     const header =
       `[conductor] Job "${jobId}" step "${step.id}" (attempt ${attempt}) — run ${runId}.\n` +
       `When this step is complete you MUST report run_id="${runId}" and its outcome.\n\n` +
