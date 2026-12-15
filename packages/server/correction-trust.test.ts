@@ -12,7 +12,7 @@ import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
 import { featureState, jobRuntime } from "../core/testing.ts"
-import { actionStep, commandStep, job, rerunJobs, workflow } from "../core/testing.ts"
+import { actionStep, agentStep, commandStep, job, rerunJobs, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -108,6 +108,55 @@ function fixture() {
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
+
+test("answer delivery keeps the owner decision and pauses on revocation", async () => {
+  const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step } = fixture()
+  const caller = key("correct", "correct")
+  install(signer.entry, caller.entry)
+  const flow = { ...snapshot, workflow: workflow({ work: job([
+    agentStep("edit", "builder", "Update the view.", { interactive: true }), step,
+  ]) }, { builder: { agent: "build" } }) }
+  save(policy)
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated,workflow_digest)
+      VALUES('f','local','p','test','test',?,'paused',1,1,?)`, [JSON.stringify(state), workflowDigest])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('q','p','local',7,'running','f',1,1)`)
+    const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+    const contract = "c".repeat(64)
+    const head = "a".repeat(40)
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, workflow: () => ({ state: "valid", snapshot: flow }),
+      exclusive: (_, work) => work(), inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios,
+        clean: true, stopped: true, unpublished: true, isolated: true, remote: "absent", head }) }
+    const payload = { revision: 0, head, decision: { version: 1, project: "p", feature: "f", queue: "q", contract,
+      scenarios, reference: "decision", revision: 1 } }
+    const proof = caller.proof({ feature: "f", requestId: "once", expiresAt: 100, payloadDigest: contentDigest(payload) })
+    expect(await correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: "once" })).toBe("accepted")
+    const prompts: string[] = []
+    let session = 0
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+      log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected action") } },
+      sessions: { createSession: async () => ({ id: String(++session) }), prompt: async input => { prompts.push(input.text) },
+        status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
+    await engine.reconcile()
+    const runId = store.getActiveRun("f")!.id
+    await engine.report({ runId, ask: "Which label?" })
+    await engine.answer(runId, "Use another label")
+    expect(prompts).toHaveLength(2)
+    for (const prompt of prompts) expect(prompt).toContain(JSON.stringify(store.clarification("f")!.decision))
+    expect(prompts[1]).not.toContain("Treat the answers as binding decisions")
+    await engine.report({ runId, ask: "Which color?" })
+    install(caller.entry)
+    await engine.answer(runId, "Blue")
+    expect(prompts).toHaveLength(2)
+    expect(store.getFeature("f")?.status).toBe("paused")
+    expect(store.listAnswerDeliveries("f").some(d => d.notes === "Blue" && d.status === "pending")).toBe(true)
+  } finally { db.close() }
+})
 
 test("the engine binds the PR and obtains fresh evidence for push, create, update and merge", async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
