@@ -5,6 +5,7 @@ import { buildEvalContext, interpret, planCorrection, renderTemplate, type Pipel
 import { actionStep, rerunJobs } from "../core/testing.ts"
 import { backoff, commandStep, featureState, humanStep, job, jobRuntime, workflow } from "../core/testing.ts"
 import { applyPatch } from "./src/state.ts"
+import { prepareReview } from "./src/review.ts"
 import { Store, type VerifiedCorrection } from "./src/store.ts"
 
 const graph = workflow({
@@ -148,6 +149,8 @@ test("the receipt, retry cancellation, intent and transition commit together exa
         contract: "contract", reference: "decision", revision: 1, scenarios: [{ path: "spec", requirement: "r", scenario: "s" }] } },
     }
     const wait = db.query("SELECT status FROM resource_wait WHERE id='wait'")
+    store.insertFindings(id, "edit", [{ path: "test", line: 1, severity: "major", tags: [], body: "obsolete" }])
+    db.run("UPDATE finding SET source_job_id='work' WHERE feature_id=?", [id])
     expect(store.acceptCorrection(graph, { ...verified, revision: 2 }).status).toBe("stale_revision")
     db.run("UPDATE resource_wait SET status='claimed'")
     expect(store.acceptCorrection(graph, verified).status).toBe("unsafe_state")
@@ -157,11 +160,20 @@ test("the receipt, retry cancellation, intent and transition commit together exa
     expect(store.clarification(id)).toBeNull()
     expect(store.getFeature(id)).toEqual(paused)
     expect(wait.get()).toEqual({ status: "waiting" })
+    expect(store.listFindings(id)[0]?.historical).toBeUndefined()
     db.run("DROP TRIGGER stop_transition")
     expect(store.acceptCorrection(graph, verified).status).toBe("accepted")
     expect(wait.get()).toEqual({ status: "closed" })
     expect(store.getFeature(id)?.status).toBe("running")
     const reopened = new Store(db)
+    const history = reopened.listFindings(id)
+    expect(history[0]).toMatchObject({ historical: true, body: "obsolete", id: "F1" })
+    expect(reopened.setFindingStatus(id, "F1", "fixed")).toBe(false)
+    expect(reopened.countFindingsByStatus([id]).has(id)).toBe(false)
+    const review = prepareReview({ head: "c".repeat(40), findings: [{ path: "test", line: 2, severity: "minor",
+      body: "new issue", status: "new", blocking: false, acceptanceTests: [] }] }, history,
+      { jobId: "work", stepId: "edit", runId: "next" }, "approved")
+    expect(review.findings[0]?.id).toBe("F2")
     expect(reopened.acceptCorrection(graph, verified)).toEqual({ status: "duplicate", receipt: verified })
     expect(reopened.acceptCorrection(graph, { ...verified, requestId: "other" }).status).toBe("already_corrected")
     for (const change of [{ caller: "other" }, { payloadDigest: "different" }]) {

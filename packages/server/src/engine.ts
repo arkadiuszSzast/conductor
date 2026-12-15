@@ -611,7 +611,7 @@ export class Engine {
       return
     }
     if (step.reviewHead !== undefined) {
-      const prior = store.listFindings(featureId).filter(finding => finding.sourceJobId === jobId && finding.stepId === step.id)
+      const prior = store.listFindings(featureId).filter(finding => !finding.historical && finding.sourceJobId === jobId && finding.stepId === step.id)
       fixEvidence += `\n\nStructured review required. Submit review JSON with head and findings using conductor report --review @file (or HTTP). Reuse every previous ID, explicitly fixing/dismissing or carrying it forward; reopening requires a reason. Explicit active blockers require changes_requested, otherwise approved.\nPrevious gate findings:\n${JSON.stringify(prior)}`
     }
     const clarification = store.clarification(featureId)

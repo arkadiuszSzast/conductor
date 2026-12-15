@@ -1085,6 +1085,7 @@ export const migrations: readonly Migration[] = [
     id: "0029_feature_clarification",
     up(db) {
       addColumn(db, "feature", "workflow_digest", "TEXT")
+      addColumn(db, "finding", "historical", "INTEGER NOT NULL DEFAULT 0 CHECK(historical IN (0,1))")
       addColumn(db, "feature", "revision", "INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)")
       db.run(`CREATE TRIGGER feature_revision AFTER UPDATE ON feature
         WHEN NEW.revision = OLD.revision BEGIN

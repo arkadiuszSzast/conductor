@@ -308,6 +308,7 @@ const RUN_LOG_CAP_BYTES = 2 * 1024 * 1024
 const RUN_LOG_EMIT_WINDOW_MS = 1_000
 
 export interface FindingView {
+  readonly historical?: true
   readonly blocking: boolean | null
   readonly acceptanceTests: readonly string[]
   readonly sourceJobId: string | null
@@ -1311,6 +1312,9 @@ export class Store implements RunnerSafetyStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [feature, verified.requestId, verified.caller, verified.payloadDigest, verified.policyDigest,
         JSON.stringify(verified), JSON.stringify(plan.decisions), now])
       this.db.run("UPDATE feature SET workflow_digest=?, feedback=NULL WHERE id=?", [verified.workflowDigest, feature])
+      for (const job of Object.keys(plan.patch.jobs ?? {})) {
+        this.db.run("UPDATE finding SET historical=1 WHERE feature_id=? AND source_job_id=?", [feature, job])
+      }
       this.applyTransitionTx(feature, { kind: "human.clarified", requestId: verified.requestId }, plan)
       return { status: "accepted", receipt: verified }
     })()
@@ -2614,6 +2618,7 @@ export class Store implements RunnerSafetyStore {
 
   listFindings(featureId: string): FindingView[] {
     const rows = this.db.query("SELECT * FROM finding WHERE feature_id = ? ORDER BY seq").all(featureId) as Array<{
+      historical: number
       id: string
       step_id: string
       path: string
@@ -2632,6 +2637,7 @@ export class Store implements RunnerSafetyStore {
       reviewed_head: string | null
     }>
     return rows.map(row => ({
+      ...(row.historical === 1 ? { historical: true as const } : {}),
       blocking: row.blocking === null ? null : row.blocking === 1,
       acceptanceTests: JSON.parse(row.acceptance_tests) as string[],
       sourceJobId: row.source_job_id,
@@ -2657,8 +2663,8 @@ export class Store implements RunnerSafetyStore {
     if (featureIds.length === 0) return counts
     const rows = this.db.query(
       `SELECT feature_id, status, COUNT(*) AS total FROM finding
-       WHERE feature_id IN (${featureIds.map(() => "?").join(", ")})
-       GROUP BY feature_id, status`,
+        WHERE historical=0 AND feature_id IN (${featureIds.map(() => "?").join(", ")})
+        GROUP BY feature_id, status`,
     ).all(...featureIds) as Array<{ feature_id: string; status: "new" | "fixed" | "dismissed" | "reopened"; total: number }>
     for (const row of rows) {
       const existing = counts.get(row.feature_id) ?? { new: 0, fixed: 0, dismissed: 0, reopened: 0 }
@@ -2696,7 +2702,7 @@ export class Store implements RunnerSafetyStore {
   setFindingStatus(featureId: string, shortId: string, status: "new" | "fixed" | "dismissed" | "reopened", resolution?: string): boolean {
     const result = this.db.run(
       `UPDATE finding SET status = ?, resolution = COALESCE(?, resolution), synced = 0, time_updated = ?
-       WHERE id = ?`,
+       WHERE id = ? AND historical=0`,
       [status, resolution ?? null, this.clock.now(), `${featureId}:${shortId}`],
     )
     if (result.changes > 0) this.emit({ kind: "finding", featureId })
