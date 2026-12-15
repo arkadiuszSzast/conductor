@@ -51,6 +51,7 @@ export interface VerifiedCorrection {
   policyDigest: string
   workflowDigest: string
   revision: number
+  scenarioDigest?: string
   head: string
   decision: OwnerDecision
   roots: readonly string[]
@@ -1229,6 +1230,15 @@ export class Store implements RunnerSafetyStore {
   clarification(feature: string): VerifiedCorrection | null {
     const row = this.db.query("SELECT receipt FROM feature_clarification WHERE feature_id = ?").get(feature) as { receipt: string } | null
     return row ? JSON.parse(row.receipt) : null
+  }
+
+  recordPublicationEvidence(feature: string, revision: number, runId: string, verification: string, candidate: string, records: string[]) {
+    return records.length > 0 && this.db.run(`INSERT INTO correction_evidence(run_id, verification_id, candidate, records)
+      SELECT r.id, ?, ?, ? FROM run r JOIN feature f ON f.id=r.feature_id JOIN feature_clarification c ON c.feature_id=f.id
+      JOIN change_queue_entry q ON q.feature_id=f.id AND q.id=json_extract(c.receipt,'$.decision.request.queue')
+      WHERE f.id=? AND f.revision=? AND f.status='running' AND r.id=? AND r.status='running' AND r.step_type='action'
+      AND q.status='running' AND NOT EXISTS (SELECT 1 FROM run WHERE feature_id=f.id AND status='running' AND id!=r.id)
+      ON CONFLICT DO NOTHING`, [verification, candidate, JSON.stringify(records), feature, revision, runId]).changes === 1
   }
 
   correctionIntent(feature: string): Decision[] {

@@ -1,0 +1,68 @@
+# Paused delivery correction
+
+This interface is disabled by default. The standard daemon does not install a correction environment. The local tests use temporary keys and test providers.
+
+## Commands
+
+Read `revision` and `clarificationUsed` from `GET /v1/features/{id}`. Each feature permits one accepted correction. A refusal consumes no allowance. A correction does not renew attempt or review limits.
+
+Send `POST /v1/features/{id}/correct` with bearer authentication and this JSON envelope:
+
+```json
+{
+  "requestId": "request-1",
+  "expiresAt": 1800000000000,
+  "proof": {"keyId": "operator-1", "signature": "<base64>"},
+  "payload": {
+    "revision": 7,
+    "head": "<full local commit SHA>",
+    "decision": {
+      "version": 1, "project": "<registered project directory>",
+      "feature": "<id>", "queue": "<queue entry id>",
+      "contract": "<approved package SHA-256>",
+      "reference": "<owner decision id>", "revision": 1,
+      "scenarios": [{"path": "spec.md", "requirement": "Display", "scenario": "Active"}]
+    }
+  }
+}
+```
+
+Use a unique request ID of at most 128 characters. Use Unix milliseconds for expiry. Set the expiry at most 60 seconds ahead. The outer revision identifies the feature. The inner revision identifies the human decision.
+
+The provider reads the approved value. The caller cannot supply instructions or change requirements. The daemon requires a clean checkout, an absent remote branch and no previous publication attempt. It also checks the queue, workflow, approvals and execution state.
+
+HTTP 200 returns `{featureId, requestId, accepted: true}`. Acceptance records work for the reconciler. It does not confirm delivery. If the response is lost, sign the same payload and request ID again as the same caller.
+
+For `POST /v1/features/{id}/cleanup`, replace the payload with `{"confirmed":true,"revision":7,"runId":"<run id>"}`. Use the cleanup key. The executor must confirm termination of the attempt and process group, credential revocation, lease closure and no effects. An interrupt alone is insufficient. Cleanup keeps the feature paused. Read the new revision before correction.
+
+## Trust and policy installation
+
+Before activation, obtain a security review and test both project providers in isolation. Keep all files outside the project and its worktrees. Deny runners access to private keys and publication credentials.
+
+1. Install a protected JSON key file with `version: 1` and a `keys` array. Each entry contains `id`, `principal`, `project`, `operation` and `spki` (base64 DER public key).
+2. Use a separate Ed25519 key for each project, caller and operation: `correct`, `cleanup`, `launch` or `policy`.
+3. Install separate decision and evidence executables. Record each absolute `path`, SHA-256 `digest` and `timeoutMs` (1–300000).
+4. Install a protected JSON file with `policy` and `proof`. Sign the policy object. See `packages/server/correction-trust.test.ts` for an executable example.
+5. To rotate a key, register its replacement first. Remove the old entry to revoke it. Sign the same policy content again after rotation.
+
+Policy version 1 binds `project`, `workflowDigest`, `restart` jobs, `approvals` (`owner: true` and `votes`), `decision`, `evidence` and `boundaries`. Each boundary names a `job`, `step` and `operation` (`push`, `create` or `merge`). The daemon pins the policy digest at acceptance.
+
+Sign the UTF-8 bytes of canonical JSON `["conductor/v1", operation, project, keyId, data]`. Sort object keys by UTF-16 code unit. Preserve array order. Use compact JSON and safe integers. Encode signatures in base64. For commands, `data` contains `feature`, `requestId`, `expiresAt` and `payloadDigest` (lowercase SHA-256 of canonical payload bytes).
+
+For older features, the independent launch signature covers `{version:1, feature, createdAt, workflowDigest}`. The digest identifies the original workflow bytes, action versions and manifest digests. The current checkout cannot prove the original version.
+
+The host must supply the same trusted environment to the API and engine. It must serialize execution and publication. It must independently verify the approved package, scenario list, archive, remote state and reviewed commit. Only the separate publisher can write to the remote repository.
+
+The verifier must return fresh evidence for every approved scenario on each publication attempt. Each record binds the feature, contract, decision revision, candidate SHA, verification ID, scenario, assertion, result and artifact digest. The daemon checks the artifact bytes and the clarified value. A changed commit requires new evidence.
+
+## Refusals
+
+`unauthorized` (401) indicates missing authority or a disabled interface. `invalid_json` (400) indicates an invalid request body. These conflicts return HTTP 409:
+
+- `workflow_unverified`: The daemon cannot prove the original workflow or verify the policy.
+- `decision_unverified`: The owner decision or its link to the package and queue is invalid.
+- `scope_revision_required`: The request does not match the approved scenarios. Review the scope before proceeding.
+- `unsafe_state`: The daemon cannot confirm safe execution or cleanup.
+- `stale_revision`: The feature changed. Read the current state again.
+- `request_conflict`: The request ID belongs to another caller, payload or feature.
+- `already_corrected`: The feature used its allowance.

@@ -1,10 +1,12 @@
 import type { FeatureState } from "@conductor/core"
-import { canonical, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
+import { canonical, contentDigest, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
+import type { ActionExecutor } from "./action-host.ts"
 import type { CorrectionProviders, DecisionRequest, Scenario } from "./correction-provider.ts"
 import type { Store } from "./store.ts"
 import type { WorkflowStatus } from "./workflow-registry.ts"
 
 export interface DeliveryProof {
+  publication?: { reviewedHead: string; remoteHead: string | null; archiveMatches: true; base: string; pr: number | null }
   contract: string
   queue: string
   scenarios: Scenario[]
@@ -19,6 +21,7 @@ export interface DeliveryProof {
 }
 
 export interface CorrectionEnvironment {
+  publisher?: ActionExecutor
   termination?(target: Attempt): Promise<Termination | null>
   trust: CorrectionTrust
   providers: CorrectionProviders
@@ -45,7 +48,9 @@ interface Termination extends Attempt {
   effects: "none"
 }
 
-export async function cleanup(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>) {
+type Refusal = "unauthorized" | "unsafe_state" | "stale_revision" | "scope_revision_required" | "workflow_unverified" | "decision_unverified"
+
+export async function cleanup(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>): Promise<Refusal | "accepted"> {
   const identity = store.correctionIdentity(feature)
   if (!identity || !fields(body, "expiresAt payload proof requestId") || typeof body.requestId !== "string" ||
       !nonempty(body.requestId) || body.requestId.length > 128) return "unauthorized"
@@ -95,7 +100,7 @@ function valid(input: Payload, project: string, feature: string) {
     d.scenarios.every(s => s && fields(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(nonempty))
 }
 
-export async function correct(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>) {
+export async function correct(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>): Promise<Refusal | ReturnType<Store["acceptCorrection"]>["status"]> {
   const initial = store.correctionIdentity(feature)
   if (!initial || !fields(body, "expiresAt payload proof requestId") || typeof body.requestId !== "string" ||
       !nonempty(body.requestId) || body.requestId.length > 128) return "unauthorized"
@@ -139,6 +144,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
           !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
       if (authorize()?.caller !== auth.caller) return "unauthorized"
       return store.acceptCorrection(snapshot.workflow, { ...identity, decision, head: payload.head, revision: payload.revision,
+        scenarioDigest: contentDigest(proof.scenarios),
         roots: policy.restart, publication: policy.boundaries, policyDigest: digest, workflowDigest: policy.workflowDigest }).status
     })
   } catch { return "unsafe_state" }

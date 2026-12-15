@@ -1100,6 +1100,12 @@ export const migrations: readonly Migration[] = [
         dispatch_intent TEXT NOT NULL,
         time_created INTEGER NOT NULL
       )`)
+      db.run(`CREATE TABLE correction_evidence (
+        run_id TEXT PRIMARY KEY NOT NULL REFERENCES run(id),
+        verification_id TEXT NOT NULL UNIQUE,
+        candidate TEXT NOT NULL,
+        records TEXT NOT NULL
+      )`)
     },
   },
 ]

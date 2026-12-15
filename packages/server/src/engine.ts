@@ -84,6 +84,7 @@ import { NoLiveRunnerError } from "./runner-transport.ts"
 import type { WorkflowResolver, WorkflowSnapshot } from "./workflow-registry.ts"
 import { RunnerOperationError, type Clock, type Logger, type ProcessRunner, type ProviderTurnError, type SessionClient } from "./ports.ts"
 import type { ActionExecutor } from "./action-host.ts"
+import { publishCorrected } from "./correction-publication.ts"
 import { actionBindingsForReconciler } from "./workflow-reservation.ts"
 import type { ResolvedActionBinding } from "./workflow-reservation.ts"
 import { routeNewDispatch } from "./runner-router.ts"
@@ -504,8 +505,8 @@ export class Engine {
       return false
     }
     if (!corrections || receipt.workflowDigest !== snapshot.workflowDigest || current.recordedDigest !== snapshot.workflowDigest) return stop()
-    // Keep publication closed until the action host can enforce the verified SHA.
-    if (receipt.publication.some(boundary => boundary.job === job && boundary.step === step.id)) return stop()
+    if (receipt.publication.some(boundary => boundary.job === job && boundary.step === step.id) &&
+        (!corrections.publisher || corrections.publisher === this.deps.actions || step.type !== "action" || activeId)) return stop()
     try {
       const { decision, policyDigest } = receipt
       const loaded = corrections.providers.load(corrections.policyPath, snapshot, policyDigest)
@@ -1235,7 +1236,14 @@ export class Engine {
     }
     const execution = (async () => {
       try {
-        const result = await actions.execute(binding, ctx, { runLog })
+        const publication = store.clarification(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
+        const result = publication
+          ? await publishCorrected(store, this.deps.corrections!, runId, binding, ctx).catch(() => null)
+          : await actions.execute(binding, ctx, { runLog })
+        if (!result || (publication && result.ok !== true)) {
+          store.markEscalated(featureId, "Publication blocked. Check the evidence and remote state before any further action.")
+          return
+        }
         if (result.ok === "pending") {
           const claimed = store.recordPendingObservation(runId, result.state, clock.now() + result.nextPollMs)
           if (!claimed) {
@@ -2637,6 +2645,10 @@ export class Engine {
           await this.reconcileActionRun(feature, snapshot, jobId, step, active)
         }
       } else if (step.type === "action" && !this.actionRuns.has(active.id)) {
+        if (store.clarification(feature.id)?.publication.some(b => b.job === jobId && b.step === stepId)) {
+          store.markEscalated(feature.id, "The daemon restarted during publication. The remote result is unknown.")
+          return
+        }
         // A running action run with no tracked execution and no pending
         // observation means the daemon restarted mid-action. Waiting for
         // TTL would stall the feature for no reason: conclude it failed

@@ -7,6 +7,14 @@ const results = scenarios.map(scenario => {
     value: decision.value, artifact: bytes.toString("base64"), digest: createHash("sha256").update(bytes).digest("hex") }
 })
 switch (runId) {
+  case "timeout": await Bun.sleep(2000); break
+  case "malformed": console.log("{"); process.exit(0)
+  case "error": process.exitCode = 1; break
+  case "version": console.log(JSON.stringify({ version: 2, results })); process.exit(0)
+  case "feature": results[0].feature = "other"; break
+  case "contract": results[0].contract = "other"; break
+  case "revision": results[0].revision++; break
+  case "assertion": results[0].assertion = ""; break
   case "missing": results.pop(); break
   case "duplicate": results.push(results[0]); break
   case "stale": results[0].candidate = "b".repeat(40); break

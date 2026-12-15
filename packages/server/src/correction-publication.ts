@@ -1,0 +1,53 @@
+import { randomUUID } from "node:crypto"
+import type { ActionRunContext } from "@conductor/core"
+import type { ActionHostExecuteResult } from "./action-host.ts"
+import type { CorrectionEnvironment } from "./correction.ts"
+import { canonical, contentDigest } from "./correction-trust.ts"
+import type { Store } from "./store.ts"
+import { actionBindingsForReconciler, type ResolvedActionBinding } from "./workflow-reservation.ts"
+
+export async function publishCorrected(store: Store, env: CorrectionEnvironment, runId: string,
+  binding: ResolvedActionBinding, ctx: ActionRunContext): Promise<ActionHostExecuteResult | null> {
+  const { featureId, jobId, stepId, inputs } = ctx
+  return env.exclusive(featureId, async () => {
+    const receipt = store.clarification(featureId)
+    const current = store.correctionIdentity(featureId)
+    const publisher = env.publisher
+    if (!publisher || !current || !receipt || !current.state.clarified || current.state.status !== "running" ||
+        current.state.jobs[jobId]?.currentStep !== stepId || current.state.worktree !== ctx.workdir ||
+        store.getActiveRunForStep(featureId, jobId, stepId)?.id !== runId) return null
+    const { state, project, revision } = current
+    const { decision, policyDigest, workflowDigest } = receipt
+    const workflow = env.workflow(project)
+    if (workflow.state !== "valid" || workflow.snapshot.workflowDigest !== workflowDigest || current.recordedDigest !== workflowDigest ||
+        actionBindingsForReconciler(workflow.snapshot.actionBindings).get(jobId, stepId) !== binding) return null
+    const loaded = env.providers.load(env.policyPath, workflow.snapshot, policyDigest)
+    const boundary = loaded?.policy.boundaries.find(b => b.job === jobId && b.step === stepId)
+    if (!loaded || !boundary) return null
+    const proof = await env.inspect(state)
+    const target = proof?.publication
+    if (!proof || !target || !state.branch || proof.clean !== true || proof.isolated !== true || proof.stopped !== true ||
+        proof.remote === "unknown" || target.archiveMatches !== true || target.reviewedHead !== proof.head ||
+        proof.contract !== decision.request.contract || proof.queue !== decision.request.queue ||
+        contentDigest(proof.scenarios) !== receipt.scenarioDigest) return null
+    if (boundary.operation === "push") {
+      if (inputs.branch !== state.branch || (inputs.remote ?? "origin") !== "origin") return null
+    } else {
+      if (proof.remote !== "present" || target.remoteHead !== proof.head) return null
+      if (boundary.operation === "create" && (inputs.head !== state.branch || (inputs.base ?? "main") !== target.base)) return null
+      if (boundary.operation === "merge" && (!target.pr || target.pr !== state.pr || Number(inputs.pr) !== target.pr)) return null
+    }
+    const check = async () => canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) === canonical(decision)
+    if (!await check()) return null
+    const verification = randomUUID()
+    const records = await env.providers.verify(loaded.policy, { version: 1, runId: verification, candidate: proof.head,
+      decision, scenarios: proof.scenarios })
+    if (!records || !await check()) return null
+    const latest = await env.inspect(state)
+    const registered = env.workflow(project)
+    if (!latest || canonical(latest) !== canonical(proof) || registered.state !== "valid" || registered.snapshot !== workflow.snapshot ||
+        !env.providers.load(env.policyPath, registered.snapshot, policyDigest) ||
+        !store.recordPublicationEvidence(featureId, revision, runId, verification, proof.head, records)) return null
+    return publisher.execute(binding, { ...ctx, verifiedHead: proof.head })
+  })
+}

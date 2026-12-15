@@ -1,5 +1,7 @@
 # HTTP API v1
 
+See [Paused delivery correction](paused-delivery.md) for the optional signed `correct` and `cleanup` commands.
+
 The daemon's control surface: REST plus an SSE invalidation stream. The API
 is a pure projection over the store and workflow registry — commands route
 through the same engine methods every other client uses, and no workflow

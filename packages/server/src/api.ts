@@ -193,6 +193,13 @@ export interface ApiDeps {
 // ------------------------------------------------------------------ errors
 
 export type ApiErrorCode =
+  | "scope_revision_required"
+  | "decision_unverified"
+  | "workflow_unverified"
+  | "unsafe_state"
+  | "stale_revision"
+  | "request_conflict"
+  | "already_corrected"
   | "unauthorized"
   | "not_found"
   | "invalid_json"
@@ -216,6 +223,13 @@ interface ErrorBody {
 }
 
 const ERROR_STATUS: Record<ApiErrorCode, number> = {
+  scope_revision_required: 409,
+  decision_unverified: 409,
+  workflow_unverified: 409,
+  unsafe_state: 409,
+  stale_revision: 409,
+  request_conflict: 409,
+  already_corrected: 409,
   unauthorized: 401,
   not_found: 404,
   invalid_json: 400,
@@ -1375,7 +1389,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       const command = action === "correct" ? correct : cleanup
       const code = await command(store, deps.corrections, featureId, parsed.body)
       if (code === "accepted" || code === "duplicate") return json(200, { featureId, requestId: parsed.body.requestId, accepted: true }, requestId)
-      return json(code === "unauthorized" ? 401 : 409, { error: { code, message: "Correction refused.", requestId } }, requestId)
+      return error(requestId, code, "The daemon refused the correction command.")
     }
     const feature = store.getFeature(featureId)
     if (!feature) return error(requestId, "not_found", `unknown feature "${featureId}"`)

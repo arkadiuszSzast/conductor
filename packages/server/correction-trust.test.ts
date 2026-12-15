@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { CorrectionProviders } from "./src/correction-provider.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
+import { publishCorrected } from "./src/correction-publication.ts"
 import { runMigrations } from "./src/migrations.ts"
 import { Store } from "./src/store.ts"
 import { cleanup, correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
@@ -85,10 +86,10 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   const workflowDigest = "a".repeat(64)
   const step = actionStep("send", "git/push@v1")
   const snapshot: WorkflowSnapshot = { projectDir: "p", workflowDigest, source: "test", warnings: [], loadedAt: 1,
-    workflow: workflow({ work: job([step]) }, {}), actionBindings: { send: {
+    workflow: workflow({ work: job([step]) }, {}), actionBindings: { [JSON.stringify(["work", "send"])]: {
       jobId: "work", stepId: "send", uses: step.uses, digest: "b".repeat(64), sourcePath: "manifest",
       manifest: { name: "git/push", version: "1.0.0", inputs: {}, outputs: {}, capabilities: [],
-        run: { kind: "process", command: ["push"] } },
+        run: { kind: "inprocess", handler: "git/push" } },
     } } }
   const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
     boundaries: [{ job: "work", step: "send", operation: "push" }], decision: program("decision.js"), evidence: program("evidence.js") }
@@ -116,7 +117,8 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   const input = { version: 1 as const, runId: "fresh", candidate: "a".repeat(40), decision: decision!,
     scenarios: [...scenarios, { ...scenarios[0]!, scenario: "finished" }] }
   expect(await providers.verify(loaded.policy, input)).toHaveLength(2)
-  for (const runId of ["missing", "duplicate", "stale", "artifact", "corrupt", "wrong", "failed", "replay"]) {
+  for (const runId of ["missing", "duplicate", "stale", "artifact", "corrupt", "wrong", "failed", "replay",
+    "timeout", "malformed", "error", "version", "feature", "contract", "revision", "assertion"]) {
     expect(await providers.verify(loaded.policy, { ...input, runId })).toBeNull()
   }
   const caller = key("operator", "correct")
@@ -155,6 +157,28 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
     expect(await submit(winner, { ...request, revision: 2 })).toBe("request_conflict")
     expect(store.correctionIdentity("f")?.recordedDigest).toBe(workflowDigest)
     expect(store.getTransitions("f")).toHaveLength(1)
+    const runId = store.insertRun({ featureId: "f", jobId: "work", stepId: "send", stepType: "action", attempt: 1 })
+    const sent: string[] = []
+    env.publisher = { execute: async (_, ctx) => {
+      sent.push(ctx.verifiedHead!)
+      return { ok: true, outputs: {} }
+    } }
+    const send = () => publishCorrected(store, env, runId, Object.values(snapshot.actionBindings)[0]!, {
+      featureId: "f", jobId: "work", stepId: "send", inputs: { branch: "local" }, workdir: "test", capabilities: [],
+    })
+    expect(await send()).toBeNull()
+    local.publication = { reviewedHead: local.head, archiveMatches: true, remoteHead: null, base: "main", pr: null }
+    local.head = "b".repeat(40)
+    expect(await send()).toBeNull()
+    local.head = input.candidate
+    install(caller.entry)
+    expect(await send()).toBeNull()
+    install(signer.entry, caller.entry, witness.entry)
+    expect(sent).toEqual([])
+    expect((await send())?.ok).toBe(true)
+    expect(await send()).toBeNull()
+    expect(sent).toEqual([input.candidate])
+    expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([{ candidate: input.candidate }])
   } finally { db.close() }
   writeFileSync(policy.evidence.path, "changed")
   expect(await providers.verify(loaded.policy, input)).toBeNull()

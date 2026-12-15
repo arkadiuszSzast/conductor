@@ -45,6 +45,11 @@ const unique = (values: string[]) => Array.isArray(values) && values.length > 0 
 const actions = { push: "git/push", merge: "github/pr-merge", create: "github/pr-create" }
 
 function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
+  for (const { manifest } of Object.values(snapshot.actionBindings)) {
+    const publishes = Object.values(actions).includes(manifest.name)
+    if (manifest.run.kind !== "inprocess") return false
+    if ((publishes || Object.values(actions).includes(manifest.run.handler)) && manifest.run.handler !== manifest.name) return false
+  }
   const expected = Object.values(snapshot.actionBindings).flatMap(binding => {
     const operation = Object.entries(actions).find(([, name]) => name === binding.manifest.name)?.[0]
     return operation ? [canonical({ job: binding.jobId, step: binding.stepId, operation })] : []
