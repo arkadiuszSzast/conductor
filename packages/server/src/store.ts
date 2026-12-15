@@ -2955,6 +2955,10 @@ export class Store implements RunnerSafetyStore {
     const changed = this.db.transaction(() => {
       const identity = this.correctionIdentity(feature)
       if (identity?.revision !== revision || identity.state.status !== "paused") return false
+      if (this.db.query(`SELECT 1 WHERE
+        EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed') OR
+        EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
+        EXISTS (SELECT 1 FROM run WHERE feature_id=?1 AND status='running')`).get(feature)) return false
       const now = this.clock.now()
       const updated = this.db.run(`UPDATE runner_fence SET cleanup_state='confirmed_terminated', resolved_at=?, resolution_note=?,
         classification='no_effect', classified_at=? WHERE run_id=? AND resolved_at IS NULL AND (classification IS NULL OR classification='no_effect')
