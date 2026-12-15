@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { computeActionDigest, type ActionManifest } from "@conductor/core"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { CorrectionProviders, ProviderClient } from "./src/correction-provider.ts"
@@ -95,11 +96,11 @@ function fixture() {
   }
   const workflowDigest = "a".repeat(64)
   const step = actionStep("send", "git/push@v1", { with: { branch: "local" } })
+  const manifest: ActionManifest = { name: "git/push", version: "1.0.0", inputs: { branch: { type: "string", presence: "required" } },
+    outputs: {}, capabilities: [], run: { kind: "inprocess", handler: "git/push" } }
   const snapshot: WorkflowSnapshot = { projectDir: "p", workflowDigest, source: "test", warnings: [], loadedAt: 1,
     workflow: workflow({ work: job([step]) }, {}), actionBindings: { [JSON.stringify(["work", "send"])]: {
-      jobId: "work", stepId: "send", uses: step.uses, digest: "b".repeat(64), sourcePath: "manifest",
-        manifest: { name: "git/push", version: "1.0.0", inputs: { branch: { type: "string", presence: "required" } }, outputs: {}, capabilities: [],
-        run: { kind: "inprocess", handler: "git/push" } },
+       jobId: "work", stepId: "send", uses: step.uses, digest: computeActionDigest(manifest), sourcePath: "manifest", manifest,
     } } }
   const policy = { version: 1, project: "p", workflowDigest, restart: ["work"], approvals: { owner: true, votes: ["reviewer"] },
     boundaries: [{ job: "work", step: "send", operation: "push" }], decision: program("decision.js"), evidence: program("evidence.js") }
@@ -170,8 +171,8 @@ test("the engine binds the PR and obtains fresh evidence for push, create, updat
   const bindings = steps.map(step => {
     const name = step.uses.split("@")[0]!
     const inputs = Object.fromEntries(Object.keys(step.with).map(key => [key, { type: "string", presence: "required" } as const]))
-    return { ...original, stepId: step.id, uses: step.uses, manifest: { ...original.manifest, name, inputs,
-      run: { kind: "inprocess" as const, handler: name } } }
+    const manifest = { ...original.manifest, name, inputs, run: { kind: "inprocess" as const, handler: name } }
+    return { ...original, stepId: step.id, uses: step.uses, manifest, digest: computeActionDigest(manifest) }
   })
   const flow: WorkflowSnapshot = { ...snapshot, workflow: workflow({ work: job(steps) }, {}),
     actionBindings: Object.fromEntries(bindings.map(b => [JSON.stringify(["work", b.stepId]), b])) }
@@ -359,6 +360,11 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   expect(providers.load(file, { ...snapshot, workflow: missingMerge })).toBeNull()
   const wrongAction = workflow({ work: job([actionStep("send", "github/pr-create@v1")]) }, {})
   expect(providers.load(file, { ...snapshot, workflow: wrongAction })).toBeNull()
+  const binding = Object.values(snapshot.actionBindings)[0]!
+  const changed = { ...binding.manifest, version: "2.0.0" }
+  for (const invalid of [{ ...binding, digest: "0".repeat(64) }, { ...binding, manifest: changed, digest: computeActionDigest(changed) }]) {
+    expect(providers.load(file, { ...snapshot, actionBindings: { [JSON.stringify(["work", "send"])]: invalid } })).toBeNull()
+  }
   expect(loaded.digest).toBe(contentDigest(policy))
   expect(providers.load(file, snapshot, "different")).toBeNull()
   const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]

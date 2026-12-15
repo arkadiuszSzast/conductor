@@ -228,6 +228,23 @@ describe("git/push", () => {
       expect(await push(third, first)).toBe(false)
       expect(await push(first, second)).toBe(false)
       expect(await git("-C", destination, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(second)
+      await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, second)
+      const gh: ProcessRunner = { ...offline, async exec(args, options) {
+        if (args[0] !== "gh") return offline.exec(args, options)
+        if (args[2] === "merge") {
+          expect(args.at(-1)).toBe(second)
+          await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, third)
+          await git("-C", destination, "update-ref", `refs/heads/${mirror.branch}`, first)
+          return ok()
+        }
+        const merged = args.at(-1)?.includes("mergeCommit")
+        return ok(JSON.stringify({ number: 42, headRefOid: second, headRefName: mirror.branch, baseRefName: mirror.base,
+          state: merged ? "MERGED" : "OPEN", isCrossRepository: false, mergeCommit: merged ? { oid: "c".repeat(40) } : null }))
+      } }
+      expect((await publishFromMirror(gh, { ...mirror, directory }, { ...publication, operation: "merge", pr: 42,
+        verifiedHead: second, verifiedRemoteHead: second, resolveThreads: false, deleteBranch: true })).ok).toBe(true)
+      expect(await git("-C", directory, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(third)
+      expect(await git("-C", destination, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(first)
       expect(existsSync(marker)).toBe(false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })

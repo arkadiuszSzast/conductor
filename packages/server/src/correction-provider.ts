@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { dirname } from "node:path"
+import { buildActionRegistry, resolveAction } from "@conductor/core"
 import type { ProcessExecResult, ProcessRunner } from "./ports.ts"
 import { canonical, contentDigest, CorrectionTrust } from "./correction-trust.ts"
 import type { WorkflowSnapshot } from "./workflow-registry.ts"
@@ -71,8 +72,9 @@ function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
       if (step.type !== "action") continue
       const key = JSON.stringify([job, step.id])
       const binding = snapshot.actionBindings[key]
-      if (!binding || declared.has(key) || binding.jobId !== job || binding.stepId !== step.id ||
-          binding.uses !== step.uses || step.uses.split("@")[0] !== binding.manifest.name) return false
+      if (!binding || declared.has(key) || binding.jobId !== job || binding.stepId !== step.id || binding.uses !== step.uses) return false
+      const resolved = resolveAction(step.uses, buildActionRegistry([binding]))
+      if (!resolved.ok || resolved.digest !== binding.digest) return false
       declared.add(key)
     }
   }
