@@ -1271,14 +1271,18 @@ export class Store implements RunnerSafetyStore {
       ? { status: "duplicate", receipt } : { status: "request_conflict" }
   }
 
-  private hasOpenExecution(feature: string): boolean {
+  hasOpenExecution(feature: string): boolean {
     return !!this.db.query(`SELECT 1 WHERE
       EXISTS (SELECT 1 FROM run r WHERE r.feature_id = ?1 AND (
         r.status='running' OR (r.status='uncertain' AND NOT EXISTS (SELECT 1 FROM runner_fence f WHERE f.run_id=r.id AND
           f.resolved_at IS NOT NULL AND f.cleanup_state='confirmed_terminated' AND f.classification='no_effect')) OR
         r.time_finished IS NULL OR r.pending_question IS NOT NULL OR
         EXISTS (SELECT 1 FROM runner_binding WHERE run_id=r.id AND phase!='concluded') OR
-        EXISTS (SELECT 1 FROM runner_operation WHERE run_id=r.id AND phase NOT IN ('completed','not_sent')) OR
+        EXISTS (SELECT 1 FROM runner_operation o WHERE o.run_id=r.id AND o.phase NOT IN ('completed','not_sent')
+          AND NOT (o.phase='unknown' AND r.status='uncertain' AND EXISTS (
+            SELECT 1 FROM correction_cleanup c JOIN runner_binding b ON b.run_id=c.run_id
+            WHERE c.run_id=r.id AND c.attempt=r.attempt AND c.daemon_generation=o.owner_generation
+              AND c.daemon_generation=b.daemon_generation AND c.process_generation=b.process_generation))) OR
         EXISTS (SELECT 1 FROM runner_fence WHERE run_id=r.id AND (resolved_at IS NULL OR cleanup_state!='confirmed_terminated')) OR
         EXISTS (SELECT 1 FROM run_credential WHERE run_id=r.id AND revoked_at IS NULL))) OR
       EXISTS (SELECT 1 FROM answer_delivery WHERE feature_id=?1 AND status NOT IN ('delivered','cancelled')) OR
@@ -2950,6 +2954,9 @@ export class Store implements RunnerSafetyStore {
         AND NOT EXISTS (SELECT 1 FROM answer_delivery WHERE run_id=runner_fence.run_id AND status NOT IN ('delivered','cancelled'))`,
         [now, JSON.stringify({ caller, requestId }), now, runId, feature, target.attempt, target.daemonGeneration, target.processGeneration])
       if (!updated.changes) return false
+      // Keep unknown writes in the audit log. Only this verified attempt can retire them.
+      this.db.run(`INSERT INTO correction_cleanup(run_id,attempt,daemon_generation,process_generation,caller,request_id,time_created)
+        VALUES(?,?,?,?,?,?,?)`, [runId, target.attempt, target.daemonGeneration, target.processGeneration, caller, requestId, now])
       this.db.run("UPDATE runner_binding SET phase='concluded', time_updated=? WHERE run_id=?", [now, runId])
       this.db.run("UPDATE feature SET time_updated=? WHERE id=?", [now, feature])
       return true

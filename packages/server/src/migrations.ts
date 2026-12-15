@@ -1101,6 +1101,15 @@ export const migrations: readonly Migration[] = [
         dispatch_intent TEXT NOT NULL,
         time_created INTEGER NOT NULL
       )`)
+      db.run(`CREATE TABLE correction_cleanup (
+        run_id TEXT PRIMARY KEY NOT NULL REFERENCES runner_fence(run_id),
+        attempt INTEGER NOT NULL,
+        daemon_generation INTEGER NOT NULL,
+        process_generation INTEGER NOT NULL,
+        caller TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      )`)
       db.run(`CREATE TABLE correction_evidence (
         run_id TEXT PRIMARY KEY NOT NULL REFERENCES run(id),
         verification_id TEXT NOT NULL UNIQUE,

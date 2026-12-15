@@ -335,7 +335,10 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     const { id } = store.createFeature({ projectDir: "p", title: "test", slug: "test", workflow: "test" })
     const runId = store.insertRun({ featureId: id, jobId: "work", stepId: "edit", attempt: 1, stepType: "agent" })
     store.bindRunnerTransport({ runId, directory: "p", transport: "opencode", daemonGeneration: 1 })
+    const op = store.claimOperation({ runId, kind: "prompt", logicalKey: runId, payloadDigest: "test", ownerGeneration: 1 })
+    expect(store.transitionOperationPhase(op.id, "prepared", "sending")).toBe(true)
     store.fenceRunnerExecution({ runId, jobId: "work", stepId: "edit", reasonCode: "startup_recovery", diagnostic: "unknown" }, () => undefined)
+    expect(store.hasOpenExecution(id)).toBe(true)
     store.setFeatureStatus(id, "paused")
     const revision = store.correctionIdentity(id)!.revision
     const payload = { runId, revision, confirmed: true }
@@ -369,6 +372,11 @@ test("cleanup requires an independent stop report and leaves the feature paused"
     store.revokeCredential(credential.id, "test")
     expect(await submit()).toBe("accepted")
     expect(store.getFence(runId)?.cleanupState).toBe("confirmed_terminated")
+    expect(store.listRunnerOperations(runId)[0]?.phase).toBe("unknown")
+    expect(store.transitionOperationPhase(op.id, "sending", "submitted")).toBe(false)
+    expect(new Store(db).hasOpenExecution(id)).toBe(false)
+    db.run("UPDATE runner_operation SET owner_generation=2 WHERE id=?", [op.id])
+    expect(store.hasOpenExecution(id)).toBe(true)
     expect(store.getFeature(id)?.status).toBe("paused")
     expect(store.listRuns(id)).toHaveLength(1)
     expect(store.correctionIntent(id)).toEqual([])
