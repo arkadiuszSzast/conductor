@@ -3,6 +3,8 @@ import { gitWorktree } from "./src/actions/git-worktree.ts"
 import { gitWorktreeRemove } from "./src/actions/git-worktree-remove.ts"
 import { gitPush } from "./src/actions/git-push.ts"
 import { publishFromMirror } from "./src/correction-publisher.ts"
+import { gitInspection } from "./src/correction-inspection.ts"
+import { featureState } from "../core/testing.ts"
 import { realProcessRunner } from "./src/process.ts"
 import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -236,12 +238,37 @@ describe("git/push", () => {
         await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, verifiedHead)
         return (await publishFromMirror(offline, { ...mirror, directory }, { ...publication, verifiedHead, verifiedRemoteHead })).ok
       }
+      const state = featureState({}, { id: "f", branch: mirror.branch, worktree: join(root, "agent") })
+      const target = { ...state, repository: mirror.repository }
+      const inspect = gitInspection(target, realProcessRunner, { ...offline, exec: (args, options) => {
+        if (options.cwd !== "/" || !args.includes("ls-remote") || !args.includes("https://github.com/org/project.git")) throw new Error("Unexpected reader")
+        return offline.exec(args, { ...options, cwd: directory })
+      } }, async (head, remoteHead) => ({ contract: "a".repeat(64), queue: "q", scenarios: [], reserved: [],
+        unpublished: remoteHead === null, stopped: true, isolated: true,
+        publication: { reviewedHead: head, remoteHead, archiveMatches: true, base: "main", pr: null } }))
+      expect(await inspect(state)).toMatchObject({ head: third, clean: true, remote: "absent" })
+      expect(await inspect({ ...state, branch: "other" })).toBeNull()
+      let attestations = 0
+      for (const [code, stdout] of [[128, ""], [0, ""], [2, "unexpected"], [0, `${third}\trefs/heads/another\n`]] as const) {
+        const unavailable = gitInspection(target, realProcessRunner, { ...offline,
+          exec: async () => ({ code, stdout, stderr: "", output: stdout }) }, async () => { attestations++; return null })
+        expect(await unavailable(state)).toBeNull()
+      }
+      expect(attestations).toBe(0)
+      await git("-C", "agent", "switch", "--detach", third)
+      expect(await inspect(state)).toBeNull()
+      await git("-C", "agent", "switch", mirror.branch)
+      const dirty = join(root, "agent/untracked")
+      writeFileSync(dirty, "work")
+      expect((await inspect(state))?.clean).toBe(false)
+      rmSync(dirty)
       for (const key of ["http.proxy", "url.https://example.invalid/.insteadOf", "include.path", "http.sslVerify"]) {
         await git("-C", directory, "config", key, key === "http.sslVerify" ? "false" : "https://example.invalid/")
         expect(await push(first, null)).toBe(false)
         await git("-C", directory, "config", "--unset", key)
       }
       expect(await push(first, null)).toBe(true)
+      expect(await inspect(state)).toMatchObject({ remote: "present", publication: { remoteHead: first } })
       expect(await push(second, first)).toBe(true)
       expect(await push(third, first)).toBe(false)
       expect(await push(first, second)).toBe(false)
