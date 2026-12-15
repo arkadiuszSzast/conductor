@@ -3,6 +3,11 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { CorrectionProviders } from "./src/correction-provider.ts"
 import { realProcessRunner } from "./src/process.ts"
+import { Database } from "bun:sqlite"
+import { runMigrations } from "./src/migrations.ts"
+import { Store } from "./src/store.ts"
+import { correct, type CorrectionEnvironment, type DeliveryProof } from "./src/correction.ts"
+import { featureState, jobRuntime } from "../core/testing.ts"
 import { actionStep, job, workflow } from "../core/testing.ts"
 import type { WorkflowSnapshot } from "./src/workflow-registry.ts"
 import { tmpdir } from "node:os"
@@ -114,6 +119,43 @@ test("signed policy and isolated providers reject incomplete, failed and stale c
   for (const runId of ["missing", "duplicate", "stale", "artifact", "corrupt", "wrong", "failed", "replay"]) {
     expect(await providers.verify(loaded.policy, { ...input, runId })).toBeNull()
   }
+  const caller = key("operator", "correct")
+  const witness = key("audit", "launch")
+  install(signer.entry, caller.entry, witness.entry)
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    const state = featureState({ work: jobRuntime() }, { id: "f", projectDir: "p", status: "paused", branch: "local", worktree: "test" })
+    db.run(`INSERT INTO feature(id,slug,project_dir,title,workflow,state,status,time_created,time_updated)
+      VALUES('f','local','p','test','test',?,'paused',1,1)`, [JSON.stringify(state)])
+    db.run(`INSERT INTO change_queue_entry(id,project_dir,change,position,status,feature_id,time_created,time_updated)
+      VALUES('q','p','local',7,'running','f',1,1)`)
+    const local: DeliveryProof = { contract: request.contract, queue: "q", scenarios, reserved: scenarios,
+      clean: true, stopped: true, unpublished: true, isolated: true, remote: "absent", head: input.candidate }
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1,
+      workflow: () => ({ state: "valid", snapshot }), inspect: async () => local, exclusive: (_, work) => work() }
+    const submit = (id: string, d = request) => {
+      const payload = { decision: d, head: input.candidate, revision: 0 }
+      const proof = caller.proof({ feature: "f", requestId: id, expiresAt: 100, payloadDigest: contentDigest(payload) })
+      return correct(store, env, "f", { payload, proof, expiresAt: 100, requestId: id })
+    }
+    expect(await submit("a")).toBe("workflow_unverified")
+    local.launch = witness.proof({ version: 1, feature: "f", createdAt: 1, workflowDigest })
+    local.remote = "unknown"
+    expect(await submit("a")).toBe("unsafe_state")
+    local.remote = "absent"
+    expect(await submit("a", { ...request, scenarios: input.scenarios })).toBe("scope_revision_required")
+    expect(await submit("a", { ...request, reference: "revoked" })).toBe("decision_unverified")
+    expect(store.getFeature("f")).toEqual(state)
+    const results = await Promise.all([submit("a"), submit("b")])
+    expect(results.sort()).toEqual(["accepted", "already_corrected"])
+    const winner = store.clarification("f")!.requestId
+    expect(await submit(winner)).toBe("duplicate")
+    expect(await submit(winner, { ...request, revision: 2 })).toBe("request_conflict")
+    expect(store.correctionIdentity("f")?.recordedDigest).toBe(workflowDigest)
+    expect(store.getTransitions("f")).toHaveLength(1)
+  } finally { db.close() }
   writeFileSync(policy.evidence.path, "changed")
   expect(await providers.verify(loaded.policy, input)).toBeNull()
   expect(providers.load(file, snapshot)).toBeNull()

@@ -267,7 +267,7 @@ function toFailureEnvelope(
 }
 
 export interface TransitionEntry {
-  readonly event: PipelineEvent
+  readonly event: PipelineEvent | { kind: "human.clarified"; requestId: string }
   readonly decisions: readonly Decision[]
   readonly time: number
 }
@@ -1230,6 +1230,15 @@ export class Store implements RunnerSafetyStore {
     return row ? JSON.parse(row.receipt) : null
   }
 
+  correctionIntent(feature: string): Decision[] {
+    const row = this.db.query("SELECT dispatch_intent FROM feature_clarification WHERE feature_id=?").get(feature) as { dispatch_intent: string } | null
+    return row ? JSON.parse(row.dispatch_intent) : []
+  }
+
+  finishCorrectionIntent(feature: string): void {
+    this.db.run("UPDATE feature_clarification SET dispatch_intent='[]' WHERE feature_id=?", [feature])
+  }
+
   correctionReplay(feature: string, request: Pick<VerifiedCorrection, "caller" | "requestId" | "payloadDigest">): CorrectionResult | null {
     const prior = this.db.query("SELECT receipt FROM feature_clarification WHERE request_id = ?").get(request.requestId) as { receipt: string } | null
     if (!prior) return this.clarification(feature) ? { status: "already_corrected" } : null
@@ -1262,7 +1271,7 @@ export class Store implements RunnerSafetyStore {
       if (!current || current.revision !== verified.revision) return { status: "stale_revision" }
       if (current.project !== project || (current.recordedDigest !== null && current.recordedDigest !== verified.workflowDigest) ||
           !this.db.query(`SELECT 1 FROM change_queue_entry WHERE id=? AND feature_id=? AND project_dir=? AND status='running'`).get(queue, feature, project) ||
-          this.hasOpenExecution(feature) || !verified.publication.length || verified.publication.some(({ job, step }) =>
+          this.hasOpenExecution(feature) || this.getPendingRunAction(feature) || !verified.publication.length || verified.publication.some(({ job, step }) =>
             this.db.query("SELECT 1 FROM run WHERE feature_id=? AND job_id=? AND step_id=?").get(feature, job, step))) {
         return { status: "unsafe_state" }
       }
@@ -1284,7 +1293,7 @@ export class Store implements RunnerSafetyStore {
     return result
   }
 
-  private applyTransitionTx(featureId: string, event: PipelineEvent | { kind: "human.clarified"; requestId: string }, transition: Transition): void {
+  private applyTransitionTx(featureId: string, event: TransitionEntry["event"], transition: Transition): void {
     const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(featureId) as FeatureRow | null
     if (!row) throw new Error(`conductor: feature ${featureId} not found`)
     const current = toFeatureState(row)
@@ -2669,7 +2678,7 @@ export class Store implements RunnerSafetyStore {
        WHERE feature_id = ? ORDER BY time_created DESC LIMIT ?`,
     ).all(featureId, limit) as Array<{ event: string; decisions: string; time_created: number }>
     return rows.map(row => ({
-      event: JSON.parse(row.event) as PipelineEvent,
+      event: JSON.parse(row.event) as TransitionEntry["event"],
       decisions: JSON.parse(row.decisions) as Decision[],
       time: row.time_created,
     }))

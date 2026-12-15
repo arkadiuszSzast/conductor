@@ -210,6 +210,17 @@ async function startFeature(
   return body.feature
 }
 
+it("keeps correction closed with a shared bearer alone", async () => {
+  const { request, daemon, project } = await makeApi({ auth: { mode: "bearer", token: "test" } })
+  const feature = daemon.store.createFeature({ title: "test", slug: "test", projectDir: project, workflow: "agent-only" })
+  await daemon.engine.pause(feature.id)
+  const before = daemon.store.correctionIdentity(feature.id)
+  const response = await request("POST", `/v1/features/${feature.id}/correct`, {}, { authorization: "Bearer test" })
+  expect(response.status).toBe(401)
+  expect(daemon.store.correctionIdentity(feature.id)).toEqual(before)
+  expect(daemon.store.clarification(feature.id)).toBeNull()
+})
+
 describe("API: health and probes", () => {
   it("livez/readyz reflect daemon health and stay unauthenticated under bearer auth", async () => {
     const { request } = await makeApi({ auth: { mode: "bearer", token: "secret-token" } })

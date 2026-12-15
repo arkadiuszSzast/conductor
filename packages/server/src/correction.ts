@@ -1,0 +1,99 @@
+import type { FeatureState } from "@conductor/core"
+import { canonical, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
+import type { CorrectionProviders, DecisionRequest, Scenario } from "./correction-provider.ts"
+import type { Store } from "./store.ts"
+import type { WorkflowStatus } from "./workflow-registry.ts"
+
+export interface DeliveryProof {
+  contract: string
+  queue: string
+  scenarios: Scenario[]
+  reserved: Scenario[]
+  launch?: Signature
+  head: string
+  clean: boolean
+  remote: "absent" | "present" | "unknown"
+  unpublished: boolean
+  isolated: boolean
+  stopped: boolean
+}
+
+export interface CorrectionEnvironment {
+  trust: CorrectionTrust
+  providers: CorrectionProviders
+  policyPath: string
+  workflow(project: string): WorkflowStatus
+  now(): number
+  // The host must hold the execution and publication lock through commit.
+  exclusive<T>(feature: string, work: () => Promise<T>): Promise<T>
+  inspect(state: FeatureState): Promise<DeliveryProof | null>
+}
+
+interface Payload {
+  revision: number
+  head: string
+  decision: DecisionRequest
+}
+
+const nonempty = (v: unknown) => typeof v === "string" && v.trim().length > 0
+const fields = (v: object, names: string) => Object.keys(v).sort().join(" ") === names
+
+function valid(input: Payload, project: string, feature: string) {
+  const { revision, head, decision: d } = input
+  return fields(input, "decision head revision") && Number.isSafeInteger(revision) && revision >= 0 &&
+    typeof head === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) &&
+    d && fields(d, "contract feature project queue reference revision scenarios version") && d.version === 1 &&
+    d.feature === feature && d.project === project && nonempty(d.queue) && nonempty(d.reference) &&
+    Number.isSafeInteger(d.revision) && d.revision > 0 && typeof d.contract === "string" && /^[a-f0-9]{64}$/.test(d.contract) &&
+    Array.isArray(d.scenarios) && d.scenarios.length > 0 && new Set(d.scenarios.map(canonical)).size === d.scenarios.length &&
+    d.scenarios.every(s => s && fields(s, "path requirement scenario") && [s.path, s.requirement, s.scenario].every(nonempty))
+}
+
+export async function correct(store: Store, env: CorrectionEnvironment, feature: string, body: Record<string, unknown>) {
+  const initial = store.correctionIdentity(feature)
+  if (!initial || !fields(body, "expiresAt payload proof requestId") || typeof body.requestId !== "string" ||
+      !nonempty(body.requestId) || body.requestId.length > 128) return "unauthorized"
+  const { project } = initial
+  const payload = body.payload as Payload
+  const request = { operation: "correct" as const, project, feature, requestId: body.requestId, expiresAt: body.expiresAt as number, payload }
+  const authorize = () => env.trust.authorize(request, body.proof as Signature, env.now(), "operator")
+  const auth = authorize()
+  if (!auth) return "unauthorized"
+  try {
+    if (!payload || !valid(payload, project, feature)) return "scope_revision_required"
+    return await env.exclusive(feature, async () => {
+      if (authorize()?.caller !== auth.caller) return "unauthorized"
+      const identity = { ...auth, requestId: request.requestId }
+      const replay = store.correctionReplay(feature, identity)
+      if (replay) return replay.status
+      const current = store.correctionIdentity(feature)
+      if (!current || current.revision !== payload.revision) return "stale_revision"
+      if (current.state.status !== "paused" || current.state.pr !== null || !current.state.worktree || !current.state.branch) return "unsafe_state"
+      const workflow = env.workflow(project)
+      if (workflow.state !== "valid") return "workflow_unverified"
+      const { snapshot } = workflow
+      const loaded = env.providers.load(env.policyPath, snapshot)
+      if (!loaded || snapshot.projectDir !== project) return "workflow_unverified"
+      const { policy, digest } = loaded
+      const proof = await env.inspect(current.state)
+      if (!proof || proof.clean !== true || proof.unpublished !== true || proof.isolated !== true || proof.stopped !== true ||
+          proof.remote !== "absent" || proof.head !== payload.head) return "unsafe_state"
+      if (!verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
+      const d = payload.decision
+      if (proof.queue !== d.queue || proof.contract !== d.contract) return "decision_unverified"
+      const known = new Set(proof.scenarios.map(canonical))
+      if (known.size !== proof.scenarios.length || d.scenarios.some(s => !known.has(canonical(s)))) return "scope_revision_required"
+      const reserved = new Set(proof.reserved.map(canonical))
+      const count = d.scenarios.filter(s => reserved.has(canonical(s))).length
+      if (count && count !== d.scenarios.length) return "scope_revision_required"
+      const decision = await env.providers.resolve(policy, d, count > 0)
+      if (!decision) return "decision_unverified"
+      const latest = env.workflow(project)
+      if (latest.state !== "valid" || latest.snapshot !== snapshot || !env.providers.load(env.policyPath, snapshot, digest) ||
+          !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
+      if (authorize()?.caller !== auth.caller) return "unauthorized"
+      return store.acceptCorrection(snapshot.workflow, { ...identity, decision, head: payload.head, revision: payload.revision,
+        roots: policy.restart, publication: policy.boundaries, policyDigest: digest, workflowDigest: policy.workflowDigest }).status
+    })
+  } catch { return "unsafe_state" }
+}

@@ -148,7 +148,10 @@ export interface EngineControl {
   recoverableTargets?(featureId: string): readonly { readonly jobId: string; readonly stepId: string }[] | null
 }
 
+import { correct, type CorrectionEnvironment } from "./correction.ts"
+
 export interface ApiDeps {
+  readonly corrections?: CorrectionEnvironment
   readonly store: Store
   readonly engine: EngineControl
   readonly health: () => DaemonHealth
@@ -589,6 +592,8 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         workflowRef: workflowRefOf(feature.projectDir),
+        revision: store.correctionIdentity(featureId)?.revision,
+        clarificationUsed: store.clarification(featureId) !== null,
         feedback: store.getFeedback(featureId),
         findingCounts: store.countFindingsByStatus([featureId]).get(featureId)
           ?? { new: 0, fixed: 0, dismissed: 0, reopened: 0 },
@@ -1361,6 +1366,16 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }
 
   async function featureCommand(request: Request, featureId: string, action: string, requestId: string): Promise<Response> {
+    if (action === "correct") {
+      if (!deps.corrections || config.auth.mode !== "bearer" || !bearerAuthorized(request)) {
+        return error(requestId, "unauthorized", "Correction requires an authorized operator.")
+      }
+      const parsed = await readJsonBody(request)
+      if (!parsed.ok) return error(requestId, "invalid_json", "Expected a signed request.")
+      const code = await correct(store, deps.corrections, featureId, parsed.body)
+      if (code === "accepted" || code === "duplicate") return json(200, { featureId, requestId: parsed.body.requestId, accepted: true }, requestId)
+      return json(code === "unauthorized" ? 401 : 409, { error: { code, message: "Correction refused.", requestId } }, requestId)
+    }
     const feature = store.getFeature(featureId)
     if (!feature) return error(requestId, "not_found", `unknown feature "${featureId}"`)
     const parsed = await readJsonBody(request)
