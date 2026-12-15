@@ -2286,14 +2286,15 @@ export class Store implements RunnerSafetyStore {
    * at the read that feeds claiming, not merely at claim time, so a
    * reconcile pass never even considers a paused feature's due work.
    */
-  listDueRetryEpisodes(nowMs: number, limit = 50): RetryEpisodeRecord[] {
+  listDueRetryEpisodes(nowMs: number, limit = 50, featureId?: string): RetryEpisodeRecord[] {
     const rows = this.db.query(
       `SELECT retry_episode.* FROM retry_episode
        JOIN feature ON feature.id = retry_episode.feature_id
        WHERE retry_episode.status = 'scheduled' AND retry_episode.next_attempt_at <= ?
+         AND (? IS NULL OR retry_episode.feature_id = ?)
          AND feature.status != 'paused'
        ORDER BY retry_episode.next_attempt_at ASC LIMIT ?`,
-    ).all(nowMs, limit) as RetryEpisodeRow[]
+    ).all(nowMs, featureId ?? null, featureId ?? null, limit) as RetryEpisodeRow[]
     return rows.map(toRetryEpisodeRecord)
   }
 

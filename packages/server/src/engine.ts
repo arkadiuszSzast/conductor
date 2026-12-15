@@ -2489,7 +2489,7 @@ export class Engine {
     // the deadline when scheduled, but a daemon outage spanning the due
     // time can leave `now()` past the elapsed deadline by the time this
     // claim runs. Escalate instead of dispatching one attempt too many.
-    for (const episode of store.listDueRetryEpisodes(clock.now())) {
+    for (const episode of store.listDueRetryEpisodes(clock.now(), 50, input.id)) {
       const claimed = store.claimRetryEpisode(episode.id, clock.now())
       if (!claimed) continue
       const now = clock.now()
