@@ -2560,7 +2560,10 @@ export class Engine {
   private async reconcileFeature(input: FeatureState): Promise<void> {
     const { store, log, clock } = this.deps
     const admission = store.admission(input.id)
-    if (input.admitted && !admission) { store.markEscalated(input.id, "contract_changed"); return }
+    if (!!input.admitted !== !!admission || !!input.clarified !== !!store.clarification(input.id)) {
+      store.markEscalated(input.id, "contract_changed")
+      return
+    }
     if (admission && admission.dispatch !== "handled") {
       if (input.status === "running" || admission.dispatch === "claimed") await this.dispatchAdmission(input)
       return
@@ -2859,6 +2862,10 @@ export class Engine {
         if (store.deliveryGuard(feature.id)?.publication.some(b => b.job === jobId && b.step === stepId)) {
           const current = store.correctionIdentity(feature.id)
           if (current) store.stopPublication(feature.id, active.id, current.revision)
+          return
+        }
+        if (feature.admitted) {
+          store.markEscalated(feature.id, "dispatch_uncertain")
           return
         }
         // A running action run with no tracked execution and no pending

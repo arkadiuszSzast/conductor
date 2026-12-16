@@ -1187,6 +1187,16 @@ export class Store implements RunnerSafetyStore {
       }
       const stateObj = JSON.parse(row.state) as Record<string, unknown>
       stateObj["status"] = "escalated"
+      if (stateObj.admitted) {
+        // A late worker result cannot resolve an escalation. Keep agent runs for the runner fence.
+        for (const active of this.listActiveRuns(featureId)) {
+          this.revokeCredentialsForRun(active.id, "run_concluded")
+          if (active.stepType !== "agent") {
+            this.db.run("UPDATE run SET status='uncertain', reason=?, time_finished=? WHERE id=? AND status='running'",
+              [reason, now, active.id])
+          }
+        }
+      }
       this.db.run(
         "UPDATE feature SET status = ?, escalation = ?, state = ?, time_updated = ? WHERE id = ?",
         ["escalated", reason, JSON.stringify(stateObj), now, featureId],
