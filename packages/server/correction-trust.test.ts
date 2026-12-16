@@ -724,10 +724,7 @@ test("the pinned client routes to separate service processes and refuses a missi
   expect(await providers.resolve(loaded, request, true)).toBeNull()
 })
 
-test("signed correction checks the checkout and separate provider processes before one offline Git push", async () => {
-  const { dir, trust, install, signer, snapshot, providers, file, workflowDigest } = processFixture()
-  const caller = key("correct", "correct")
-  install(signer.entry, caller.entry)
+async function localPublication(dir: string) {
   const worktree = join(dir, "work")
   const directory = mkdtempSync(join(dir, "mirror-"))
   const destination = join(dir, "destination.git")
@@ -754,10 +751,112 @@ test("signed correction checks the checkout and separate provider processes befo
     }
     return realProcessRunner.exec(local, options)
   } }
+  const target = { repository: "org/project", branch: "local", feature: "f", directory, base: "main", token: "fixture" }
+  return { git, worktree, head, offline, target, destination, pushes: () => pushes }
+}
+
+for (const loseReply of [false, true]) test(`admitted delivery repairs before offline push (lost reply: ${loseReply})`, async () => {
+  const { dir, trust, install, snapshot, policy, file, providers, save, step } = fixture()
+  const local = await localPublication(dir)
+  const { git, worktree, head, offline, target, destination } = local
+  const admin = key("policy", "policy", dir)
+  const issuer = key("admit", "admit", dir)
+  const caller = key("correct", "correct", dir)
+  install(admin.entry, issuer.entry, caller.entry)
+  const flow = { ...snapshot, projectDir: dir, workflow: workflow({
+    edit: job([commandStep("edit", ["edit"])]),
+    review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
+    work: job([step], ["review"]),
+  }, {}) }
+  const scoped = { ...policy, project: dir, restart: ["edit"], repair: { job: "review", step: "review", outcome: "reject" } }
+  save(scoped, admin.proof(scoped))
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    expect(store.enrollProject(dir)).toBe(true)
+    const { id: queue } = store.addEntry(dir, "local")
+    expect(store.claimEntry(queue, "one")).toBe(true)
+    const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+    const contract = "c".repeat(64)
+    const request = { version: 1 as const, project: dir, feature: "f", queue, revision: 1, contract, scenarios, reference: `fail-${head}` }
+    const authority: AdmissionAuthority = {
+      exclusive: correctionLock(dir), revokeClaim: async () => false, dispatchLost: async () => false, current: async () => true,
+      async issue(target) {
+        const record: Admission = { target, authorization: "unique", expiresAt: 100, base: head, tree: await git("-C", worktree, "rev-parse", "HEAD^{tree}"),
+          title: "Approved", prompt: "Keep the separate row.", reserved: scenarios, scope: { reference: "scope", revision: 1 },
+          delivery: { owner: "owner", value: null, request } }
+        return { record, proof: issuer.proof(record) }
+      },
+    }
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, admissionAuthority: authority, now: () => 1,
+      workflow: () => ({ state: "valid", snapshot: flow }), exclusive: correctionLock(dir),
+      inspect: gitInspection({ id: "f", projectDir: dir, branch: "local", worktree, repository: target.repository }, realProcessRunner, offline,
+        async (reviewedHead, remoteHead) => ({ contract, queue, scenarios, reserved: scenarios, stopped: true, isolated: true,
+          unpublished: remoteHead === null, publication: { reviewedHead, remoteHead, archiveMatches: true, base: "main", pr: null } })),
+      publisher: { publish: async input => {
+        const result = await publishFromMirror(offline, target, input)
+        if (loseReply) throw new Error("lost reply")
+        return result
+      } } }
+    expect(await admitQueued(store, env, authority, dir, queue, "local", "one")).not.toBeNull()
+    db.run(`UPDATE feature SET state=json_set(state,'$.worktree',?,'$.branch','local') WHERE id='f'`, [worktree])
+    const commands: string[] = []
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now }, log: { log: () => {} },
+      process: { ...realProcessRunner, shell: async command => {
+        commands.push(command)
+        if (command === "edit" && commands.length > 1) {
+          expect(local.pushes()).toBe(0)
+          await git("-C", worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "repair")
+          await git("-C", target.directory, "fetch", worktree, "refs/heads/local:refs/heads/local")
+        }
+        return { code: 0, stdout: "", stderr: "", output: "" }
+      } }, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
+        status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    if (loseReply) {
+      // Stop after the durable start transition and before the first command.
+      const start = interpret(flow.workflow, store.getFeature("f")!, { kind: "feature.start" })
+      expect(store.claimDispatch("f", "worker", "one", start)).toBe(true)
+      expect(store.settleDispatch("f", "worker", false)).toBe(true)
+      await engine.pause("f")
+      const clarify = (requestId: string, extra = false) => {
+        const decision = { ...request, revision: 2, scenarios: extra ? [...scenarios, { ...scenarios[0]!, scenario: "new" }] : scenarios }
+        const payload = { revision: store.correctionIdentity("f")!.revision, head, decision }
+        const proof = caller.proof({ feature: "f", requestId, expiresAt: 100, payloadDigest: contentDigest(payload) })
+        return correct(store, env, "f", { payload, proof, expiresAt: 100, requestId })
+      }
+      expect(await clarify("extra", true)).toBe("scope_revision_required")
+      expect(await clarify("once")).toBe("accepted")
+      expect(store.admission("f")?.signed.record.delivery.value).toBeNull()
+      expect(store.deliveryGuard("f")?.decision.value).toBe("approved")
+      await engine.pause("f")
+      expect(await clarify("twice")).not.toBe("accepted")
+      await engine.resume("f")
+    } else await engine.reconcile()
+    await engine.settleActions()
+    await engine.reconcile()
+    await engine.settleActions()
+    expect(commands).toEqual(["edit", "review", "edit", "review"])
+    expect(store.getFeature("f")?.jobs.review?.reruns.review).toBe(1)
+    const repaired = await git("-C", worktree, "rev-parse", "HEAD")
+    expect(repaired).not.toBe(head)
+    expect(db.query("SELECT candidate FROM correction_evidence ORDER BY rowid").all()).toEqual([{ candidate: head }, { candidate: repaired }])
+    expect(local.pushes()).toBe(1)
+    expect(await git("-C", destination, "rev-parse", "refs/heads/local")).toBe(repaired)
+    expect(store.getFeature("f")?.status).toBe(loseReply ? "escalated" : "done")
+    expect(store.getEscalation("f")).toBe(loseReply ? "dispatch_uncertain" : null)
+  } finally { db.close() }
+})
+
+test("signed correction checks the checkout and separate provider processes before one offline Git push", async () => {
+  const { dir, trust, install, signer, snapshot, providers, file, workflowDigest } = processFixture()
+  const caller = key("correct", "correct")
+  install(signer.entry, caller.entry)
+  const { git, worktree, head, offline, target, destination, pushes } = await localPublication(dir)
   const state = featureState({}, { id: "f", slug: "local", projectDir: "p", status: "paused", branch: "local", worktree })
   const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
   const contract = "c".repeat(64)
-  const target = { repository: "org/project", branch: "local", feature: "f", directory, base: "main", token: "fixture" }
   const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, exclusive: correctionLock(dir),
     workflow: () => ({ state: "valid", snapshot }), publisher: { publish: request => publishFromMirror(offline, target, request) },
     inspect: gitInspection({ ...state, repository: target.repository }, realProcessRunner, offline, async (_, remoteHead) => ({
@@ -793,14 +892,14 @@ test("signed correction checks the checkout and separate provider processes befo
     const original = readFileSync(service)
     writeFileSync(service, "process.exit(1)")
     expect(await send()).toBeNull()
-    expect(pushes).toBe(0)
+    expect(pushes()).toBe(0)
     expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([])
     writeFileSync(service, original)
     expect((await send())?.ok).toBe(true)
     expect(await git("-C", destination, "rev-parse", "refs/heads/local")).toBe(head)
     expect(db.query("SELECT candidate FROM correction_evidence").all()).toEqual([{ candidate: head }])
     expect(await send()).toBeNull()
-    expect(pushes).toBe(1)
+    expect(pushes()).toBe(1)
   } finally { db.close() }
 }, 15000)
 
