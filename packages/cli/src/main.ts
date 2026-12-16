@@ -15,7 +15,10 @@ import { dirname, resolve } from "node:path"
 import { spawnSync } from "node:child_process"
 import {
   Daemon,
+  deliveryHost,
+  realProcessRunner,
   composeManagedRunners,
+  composeOpencodeRunners,
   createReportingReadiness,
   PluginRegistry,
   PluginSupervisor,
@@ -111,7 +114,11 @@ function startDaemon(input: DaemonStartInput): DaemonProcessHandle {
   const reportingHost = input.api.bind.host === "0.0.0.0" ? "127.0.0.1" : input.api.bind.host === "::" ? "[::1]" : input.api.bind.host
   const daemon = new Daemon(input.daemon, {
     ...(input.daemon.runners ? { sessionFactory: (store, clock, observe) => composeManagedRunners(input.daemon.runners!, store, clock, readiness, () => `http://${reportingHost}:${input.api.bind.port}`, process.env, observe) } : {}),
+    ...(input.daemon.runners?.opencode && Object.keys(input.daemon.runners.opencode).length > 0
+      ? { opencodeFactory: (store, clock) => composeOpencodeRunners(input.daemon.runners!, store, clock, () => `http://${reportingHost}:${input.api.bind.port}`, process.env) }
+      : {}),
     sessions,
+    ...(input.daemon.delivery ? { deliveryHost: deliveryHost(input.daemon.delivery, realProcessRunner) } : {}),
     runnerAvailability: () => runners.list().length > 0,
     logger,
   })
@@ -187,6 +194,7 @@ function startDaemon(input: DaemonStartInput): DaemonProcessHandle {
       store: daemon.store,
       ...(input.daemon.runners ? { worker: { store: daemon.store, engine: daemon.engine, readiness, clock: { now: () => Date.now() } } } : {}),
       engine: daemon.engine,
+      ...(daemon.corrections ? { corrections: daemon.corrections } : {}),
       health: () => daemon.health(),
       testNotifications: () => daemon.testNotifications(),
       resolveWorkflow: daemon.registry.resolver,

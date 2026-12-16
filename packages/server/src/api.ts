@@ -96,7 +96,7 @@ export interface EngineControl {
     input: { title: string; description?: string; workflow?: string; pr?: number; sessionId?: string; inputs?: unknown },
   ): Promise<
     | { readonly ok: true; readonly feature: FeatureState }
-    | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow"; readonly message: string }
+    | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow" | "protected_queue_required" | "project_identity_unknown"; readonly message: string }
     | {
         readonly ok: false
         readonly code: "invalid_input"
@@ -148,7 +148,10 @@ export interface EngineControl {
   recoverableTargets?(featureId: string): readonly { readonly jobId: string; readonly stepId: string }[] | null
 }
 
+import { cleanup, correct, type CorrectionEnvironment } from "./correction.ts"
+
 export interface ApiDeps {
+  readonly corrections?: CorrectionEnvironment
   readonly store: Store
   readonly engine: EngineControl
   readonly health: () => DaemonHealth
@@ -190,11 +193,21 @@ export interface ApiDeps {
 // ------------------------------------------------------------------ errors
 
 export type ApiErrorCode =
+  | "scope_revision_required"
+  | "decision_unverified"
+  | "workflow_unverified"
+  | "unsafe_state"
+  | "stale_revision"
+  | "request_conflict"
+  | "already_corrected"
   | "unauthorized"
   | "not_found"
   | "invalid_json"
   | "invalid_request"
   | "project_not_configured"
+  | "protected_queue_required"
+  | "project_identity_unknown"
+  | "legacy_correction_required"
   | "unknown_workflow"
   | "invalid_input"
   | "invalid_queue_entry"
@@ -213,11 +226,21 @@ interface ErrorBody {
 }
 
 const ERROR_STATUS: Record<ApiErrorCode, number> = {
+  scope_revision_required: 409,
+  decision_unverified: 409,
+  workflow_unverified: 409,
+  unsafe_state: 409,
+  stale_revision: 409,
+  request_conflict: 409,
+  already_corrected: 409,
   unauthorized: 401,
   not_found: 404,
   invalid_json: 400,
   invalid_request: 400,
   project_not_configured: 422,
+  protected_queue_required: 409,
+  project_identity_unknown: 409,
+  legacy_correction_required: 409,
   unknown_workflow: 422,
   invalid_input: 422,
   invalid_queue_entry: 422,
@@ -383,7 +406,7 @@ function parseStatusFilter(raw: string): FeatureStatus[] | null {
  *  (always feature-scoped) plus the plugin subsystem's own invalidation,
  *  which has no feature to scope to — subscribers refetch the plugin
  *  listing on it exactly as they refetch feature state on a `StoreChange`. */
-type SseChangeFrame = StoreChange | { readonly kind: "plugins" }
+type SseChangeFrame = StoreChange | { readonly kind: "plugins" | "queue" }
 
 export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   const { store, engine, health, resolveWorkflow, workflowStatus, registerProject, runners, plugins, logger, changeQueue, testNotifications } = deps
@@ -419,7 +442,9 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }, config.sseKeepAliveMs ?? SSE_KEEPALIVE_MS)
   ;(keepAlive as { unref?: () => void }).unref?.()
 
-  const unsubscribe = store.onChange(broadcast)
+  const unsubscribeFeatures = store.onChange(broadcast)
+  const unsubscribeQueue = store.onQueueChange(() => broadcast({ kind: "queue" }))
+  const unsubscribe = () => { unsubscribeFeatures(); unsubscribeQueue() }
   const unsubscribePlugins = plugins?.subscribe(() => broadcast({ kind: "plugins" }))
 
   const error = (requestId: string, code: ApiErrorCode, message: string): Response =>
@@ -496,6 +521,18 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     if (status === undefined) return null
     if (status.state !== "valid" && status.state !== "stale") return null
     return { name: status.snapshot.workflow.name, stale: status.state === "stale" }
+  }
+
+  function protectionView(state: FeatureState) {
+    if (state.admitted) return { protectedStart: true, dispatch: store.admission(state.id)?.dispatch ?? "unknown" }
+    if (state.status === "paused" && store.legacyStartBlocked(state.id)) return { startRefusal: "legacy_correction_required" }
+    return {}
+  }
+
+  function queueRefusals(project: string) {
+    return store.getQueue(project).entries.flatMap(entry => entry.status === "invalid" && entry.state?.kind === "invalid"
+      ? entry.state.diagnostics.filter(d => d.kind === "start-failed" && ["authority_unavailable", "admission_refused", "project_identity_unknown"].includes(d.message))
+        .map(d => ({ change: entry.change, reason: d.message })) : [])
   }
 
   function featurePayload(featureId: string): unknown {
@@ -582,6 +619,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     return {
       feature: {
         ...feature,
+        ...protectionView(feature),
         activity,
         attention: troubled ? attention : null,
         escalation: store.getEscalation(featureId),
@@ -589,6 +627,8 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         workflowRef: workflowRefOf(feature.projectDir),
+        revision: store.correctionIdentity(featureId)?.revision,
+        clarificationUsed: store.clarification(featureId) !== null,
         feedback: store.getFeedback(featureId),
         findingCounts: store.countFindingsByStatus([featureId]).get(featureId)
           ?? { new: 0, fixed: 0, dismissed: 0, reopened: 0 },
@@ -800,8 +840,11 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(
           200,
           {
+            ...(project && store.startProtection(project, resolveWorkflow(project)?.projectDir ?? project) === "protected"
+              ? { protectedStart: true, refusals: queueRefusals(project) } : {}),
             features: records.map(record => ({
               ...record.state,
+              ...protectionView(record.state),
               escalation: store.getEscalation(record.state.id),
               currentStep: currentStepOf(record.state),
               createdAt: record.createdAt,
@@ -970,7 +1013,9 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }
 
   function queueEntryPayload(entry: QueueEntryRecord, local: LocalChanges): unknown {
+    const state = entry.featureId && store.getFeature(entry.featureId)
     return {
+      ...(state && state.admitted ? { ...protectionView(state), escalation: store.getEscalation(state.id) } : {}),
       id: entry.id,
       change: entry.change,
       position: entry.position,
@@ -993,6 +1038,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       .sort((a, b) => b.timeUpdated - a.timeUpdated || b.position - a.position)
       .slice(0, MAX_FINAL_QUEUE_ENTRIES)
     return {
+      ...(store.startProtection(projectDir) === "protected" ? { protectedStart: true } : {}),
       settings: { paused: snapshot.settings.paused, parallelism: snapshot.settings.parallelism },
       entries: [...live, ...merged].map(entry => queueEntryPayload(entry, local)),
     }
@@ -1186,6 +1232,8 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     // payloads and retry policies never leave the daemon through this
     // route. Input defaults ARE exposed: they are user-facing start
     // values, not execution secrets.
+    const protection = store.startProtection(dir, status.snapshot.projectDir)
+    if (protection === "unknown") return error(requestId, "project_identity_unknown", "Cannot establish the project identity.")
     const workflow = status.snapshot.workflow
     const jobs: Record<string, { needs: readonly string[]; steps: Array<{ id: string; kind: string; interactive?: boolean }> }> = {}
     for (const [jobId, job] of Object.entries(workflow.jobs)) {
@@ -1217,6 +1265,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     return json(
       200,
       {
+        ...(protection === "protected" ? { protectedStart: true, refusals: queueRefusals(status.snapshot.projectDir) } : {}),
         name: workflow.name,
         stale: status.state === "stale",
         jobs,
@@ -1361,6 +1410,17 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }
 
   async function featureCommand(request: Request, featureId: string, action: string, requestId: string): Promise<Response> {
+    if (action === "correct" || action === "cleanup") {
+      if (!deps.corrections || config.auth.mode !== "bearer" || !bearerAuthorized(request)) {
+        return error(requestId, "unauthorized", "Correction requires an authorized operator.")
+      }
+      const parsed = await readJsonBody(request)
+      if (!parsed.ok) return error(requestId, "invalid_json", "Expected a signed request.")
+      const command = action === "correct" ? correct : cleanup
+      const code = await command(store, deps.corrections, featureId, parsed.body)
+      if (code === "accepted" || code === "duplicate") return json(200, { featureId, requestId: parsed.body.requestId, accepted: true }, requestId)
+      return error(requestId, code, "The daemon refused the correction command.")
+    }
     const feature = store.getFeature(featureId)
     if (!feature) return error(requestId, "not_found", `unknown feature "${featureId}"`)
     const parsed = await readJsonBody(request)
@@ -1404,6 +1464,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       // an ACTIVE status, and a later resume would restart the DAG.
       case "pause":
       case "abandon": {
+        if (action === "pause" && (feature.admitted || feature.clarified) && feature.status === "escalated") return error(requestId, "conflict", "The protected delivery escalated.")
         if (feature.status === "done" || feature.status === "abandoned") {
           return error(requestId, "conflict", `feature is already ${feature.status}`)
         }
@@ -1412,8 +1473,16 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(200, featurePayload(featureId), requestId)
       }
       case "resume":
+        if ((feature.admitted || feature.clarified) && feature.status !== "paused") return error(requestId, "conflict", "Only a paused protected delivery can resume.")
         if (store.hasBlockingRunnerFence(featureId)) return error(requestId, "conflict", "Uncertain execution requires recover with acknowledgeUncertain and cleanup evidence; resume cannot clear a fence.")
-        await engine.resume(featureId)
+        try {
+          await engine.resume(featureId)
+        } catch (cause) {
+          if (cause instanceof Error && cause.message === "legacy_correction_required") {
+            return error(requestId, "legacy_correction_required", "This delivery needs an authorized correction before it can resume.")
+          }
+          throw cause
+        }
         return json(200, featurePayload(featureId), requestId)
       case "recover": {
         if (feature.status !== "escalated") {

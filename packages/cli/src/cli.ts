@@ -660,6 +660,9 @@ function printFeature(
       workflow: string | null
       pr: number | null
       escalation: string | null
+      protectedStart?: boolean
+      dispatch?: string
+      startRefusal?: string
       jobs?: Readonly<Record<string, { steps?: Readonly<Record<string, { status?: string; prompt?: string }>> }>>
       attention?: AttentionView | null
       activity?: ActivityView
@@ -684,6 +687,8 @@ function printFeature(
   deps.stdout(`step     ${feature.currentStep ?? "-"}`)
   if (feature.workflow !== null) deps.stdout(`workflow ${feature.workflow}`)
   if (feature.pr !== null) deps.stdout(`pr       #${feature.pr}`)
+  if (feature.protectedStart) deps.stdout(`Protected delivery. Start: ${feature.dispatch}.`)
+  if (feature.startRefusal) deps.stdout(`Start refused: ${feature.startRefusal}`)
   if (feature.escalation !== null) deps.stdout(`escalation ${feature.escalation}`)
   for (const target of feature.attention?.targets ?? []) {
     const next = target.nextAttemptAt !== null ? `, next attempt ${formatTime(target.nextAttemptAt)}` : ""
@@ -770,20 +775,25 @@ async function commandStatus(parsed: Parsed, deps: CliDeps, client: ApiClient, j
     return EXIT.ok
   }
   const project = stringFlag(parsed, "project")
-  const { features } = await client.listFeatures({
+  const listing = await client.listFeatures({
     ...(project !== undefined ? { project } : {}),
     ...(parsed.flags.has("active") ? { active: true } : {}),
   })
   if (json) {
-    deps.stdout(JSON.stringify({ features }))
+    deps.stdout(JSON.stringify(listing))
     return EXIT.ok
   }
+  const { features } = listing
+  if (listing.protectedStart) deps.stdout("Protected project. Use the project queue to start an approved change.")
+  for (const item of listing.refusals ?? []) deps.stdout(`${item.change}: ${item.reason}`)
   if (features.length === 0) {
     deps.stdout("no features")
     return EXIT.ok
   }
   for (const feature of features) {
     deps.stdout(`${feature.id}  ${displayStatus(feature)}  ${feature.currentStep ?? "-"}  ${feature.title}`)
+    if (feature.protectedStart) deps.stdout(`Protected delivery. Start: ${feature.dispatch}. ${feature.escalation ?? ""}`.trim())
+    if (feature.startRefusal) deps.stdout(`Start refused: ${feature.startRefusal}`)
   }
   return EXIT.ok
 }

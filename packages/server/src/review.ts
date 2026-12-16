@@ -78,7 +78,7 @@ export function validateReview(value: unknown): string | null {
 }
 
 export function prepareReview(report: ReviewReport, prior: readonly FindingView[], source: { runId: string; jobId: string; stepId: string }, verdict?: string): AcceptedReview {
-  const owned = prior.filter(finding => finding.sourceJobId === source.jobId && finding.stepId === source.stepId)
+  const owned = prior.filter(finding => !finding.historical && finding.sourceJobId === source.jobId && finding.stepId === source.stepId)
   const seen = new Set(report.findings.map(finding => finding.id))
   if (owned.some(finding => !seen.has(finding.id))) throw new Error("every previous finding from this gate must be explicitly carried forward, fixed or dismissed")
   let seq = Math.max(0, ...prior.map(finding => Number(finding.id.slice(1))))

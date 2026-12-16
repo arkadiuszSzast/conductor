@@ -126,6 +126,31 @@ async function makeHarness(auth: ApiConfig["auth"] = { mode: "none" }) {
 }
 
 type Harness = Awaited<ReturnType<typeof makeHarness>>
+it("keeps earlier paused work fenced after enrollment and allows retirement without a merge", async () => {
+  const h = await makeHarness()
+  const store = h.daemon.store
+  const feature = store.createFeature({ title: "Earlier", slug: "earlier", projectDir: h.project, workflow: "test" })
+  await h.daemon.engine.pause(feature.id)
+  expect(store.enrollProject(h.project)).toBe(true)
+  const url = `/v1/features/${feature.id}`
+  expect(await (await h.request("GET", url)).json()).toMatchObject({ feature: { status: "paused", startRefusal: "legacy_correction_required" } })
+  const refused = await h.request("POST", `${url}/resume`, {})
+  expect(refused.status).toBe(409)
+  expect(await refused.json()).toMatchObject({ error: { code: "legacy_correction_required" } })
+  expect(store.getFeature(feature.id)?.status).toBe("paused")
+  expect(store.listRuns(feature.id)).toEqual([])
+  await h.daemon.engine.abandon(feature.id)
+  expect(store.getFeature(feature.id)).toMatchObject({ status: "abandoned", pr: null })
+})
+it("advertises protected starts and directs callers to the queue", async () => {
+  const h = await makeHarness()
+  expect(h.daemon.store.enrollProject(h.project)).toBe(true)
+  const workflow = await h.request("GET", `/v1/projects/workflow?dir=${encodeURIComponent(h.project)}`)
+  expect(await workflow.json()).toMatchObject({ protectedStart: true })
+  const response = await h.request("POST", "/v1/features", { project: h.project, title: "A", inputs: { change_slug: "a" } })
+  expect(response.status).toBe(409)
+  expect(await response.json()).toMatchObject({ error: { code: "protected_queue_required" } })
+})
 const queueUrl = (h: Harness) => `/v1/projects/queue?dir=${encodeURIComponent(h.project)}`
 
 /** One merged-set read (as a scheduler pass would do) so the daemon knows the remote's archive list. */

@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto"
+import { realpathSync, statSync } from "node:fs"
+import type { SignedAdmission } from "./admission.ts"
+import { canonical, contentDigest } from "./correction-trust.ts"
 import type { AcceptedReview } from "./review.ts"
+import type { Decision as OwnerDecision } from "./correction-provider.ts"
+import { planCorrection, type WorkflowDef } from "@conductor/core"
 import type { Database } from "./database.ts"
 import { applyPatch, initialFeatureState } from "./state.ts"
 import type { CreateFeatureInput } from "./state.ts"
@@ -42,7 +47,27 @@ export interface StoreChange {
   readonly featureId: string
 }
 
+export interface VerifiedCorrection {
+  caller: string
+  requestId: string
+  payloadDigest: string
+  policyDigest: string
+  workflowDigest: string
+  revision: number
+  scenarioDigest?: string
+  head: string
+  decision: OwnerDecision
+  roots: readonly string[]
+  publication: readonly { job: string; step: string; operation?: "push" | "create" | "merge" }[]
+}
+
+type CorrectionResult = { status: "accepted" | "duplicate"; receipt: VerifiedCorrection } |
+  { status: "request_conflict" | "already_corrected" | "unsafe_state" | "stale_revision" }
+
 interface FeatureRow {
+  revision: number
+  guard_epoch: number
+  workflow_digest: string | null
   id: string
   title: string
   slug: string
@@ -247,7 +272,7 @@ function toFailureEnvelope(
 }
 
 export interface TransitionEntry {
-  readonly event: PipelineEvent
+  readonly event: PipelineEvent | { kind: "human.clarified"; requestId: string }
   readonly decisions: readonly Decision[]
   readonly time: number
 }
@@ -287,6 +312,7 @@ const RUN_LOG_CAP_BYTES = 2 * 1024 * 1024
 const RUN_LOG_EMIT_WINDOW_MS = 1_000
 
 export interface FindingView {
+  readonly historical?: true
   readonly blocking: boolean | null
   readonly acceptanceTests: readonly string[]
   readonly sourceJobId: string | null
@@ -880,6 +906,18 @@ export class WorkerInvocationConflict extends Error {
 
 export class Store implements RunnerSafetyStore {
   private readonly changeListeners = new Set<(change: StoreChange) => void>()
+  private readonly queueListeners = new Set<() => void>()
+
+  onQueueChange(listener: () => void) {
+    this.queueListeners.add(listener)
+    return () => this.queueListeners.delete(listener)
+  }
+
+  private queueChanged() {
+    for (const listener of this.queueListeners) {
+      try { listener() } catch { /* The transaction already committed. */ }
+    }
+  }
   /** run id → last run_log emission time; throttles run_log notifications at the source. */
   private readonly runLogEmits = new Map<string, number>()
 
@@ -912,12 +950,72 @@ export class Store implements RunnerSafetyStore {
     }
   }
 
+  private directoryIdentity(path: string) {
+    try {
+      const dir = realpathSync(path)
+      const stat = statSync(dir, { bigint: true })
+      return stat.isDirectory() ? { dir, key: `${stat.dev}:${stat.ino}` } : null
+    } catch {
+      return null
+    }
+  }
+
+  // Host only. Enrollment and ordinary starts take the same SQLite write lock.
+  enrollProject(path: string): boolean {
+    return this.db.transaction(() => {
+      const target = this.directoryIdentity(path)
+      if (!target) return false
+      const prior = this.db.query("SELECT project_dir, directory_id FROM protected_project WHERE project_dir=? OR directory_id=?")
+        .get(target.dir, target.key) as { project_dir: string; directory_id: string } | null
+      if (prior) return prior.project_dir === target.dir && prior.directory_id === target.key
+      const claims = this.db.query("SELECT project_dir FROM change_queue_entry WHERE status='starting'").all() as { project_dir: string }[]
+      for (const claim of claims) {
+        const identity = this.directoryIdentity(claim.project_dir)
+        if (!identity || identity.key === target.key) return false
+      }
+      const rows = this.db.query("SELECT id, project_dir, status FROM feature").all() as Pick<FeatureRow, "id" | "project_dir" | "status">[]
+      for (const row of rows) {
+        const identity = this.directoryIdentity(row.project_dir)
+        const terminal = row.status === "done" || row.status === "abandoned"
+        if (!identity && !terminal) return false
+        if (row.project_dir !== target.dir && identity?.key !== target.key) continue
+        if ((!terminal && row.status !== "paused") || this.hasOpenExecution(row.id) || this.correctionIntent(row.id).length) return false
+      }
+      this.db.run("INSERT INTO protected_project VALUES (?, ?, ?)", [target.dir, target.key, this.clock.now()])
+      return true
+    }).immediate()
+  }
+
+  startProtection(path: string, registered: string = path): "ordinary" | "protected" | "unknown" {
+    if (!this.db.query("SELECT 1 FROM protected_project LIMIT 1").get()) return "ordinary"
+    const target = this.directoryIdentity(path)
+    if (!target || target.dir !== registered) return "unknown"
+    const rows = this.db.query("SELECT project_dir, directory_id FROM protected_project WHERE project_dir IN (?, ?) OR directory_id=?")
+      .all(path, registered, target.key) as { project_dir: string; directory_id: string }[]
+    if (!rows.length) return "ordinary"
+    return rows.length === 1 && rows[0]!.project_dir === registered && rows[0]!.directory_id === target.key ? "protected" : "unknown"
+  }
+
+  startOrdinary(input: CreateFeatureInput, registered: string) {
+    return this.db.transaction(() => {
+      const protection = this.startProtection(input.projectDir, registered)
+      if (protection !== "ordinary") return protection
+      return this.createFeature(input)
+    }).immediate()
+  }
+
   createFeature(input: CreateFeatureInput): FeatureState {
+    const state = this.insertFeature(input, randomUUID())
+    this.emit({ kind: "feature", featureId: state.id })
+    return state
+  }
+
+  private insertFeature(input: CreateFeatureInput, id: string, admitted = false): FeatureState {
     const now = this.clock.now()
-    const state = initialFeatureState({ ...input, id: randomUUID() })
+    const state: FeatureState = { ...initialFeatureState({ ...input, id }), ...(admitted ? { admitted: true } : {}) }
     this.db.run(
-      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated${input.workflowDigest == null ? "" : ", workflow_digest"})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.workflowDigest == null ? "" : ", ?"})`,
       [
         state.id,
         state.slug,
@@ -932,9 +1030,86 @@ export class Store implements RunnerSafetyStore {
         null,
         now,
         now,
+        ...(input.workflowDigest == null ? [] : [input.workflowDigest]),
       ],
     )
-    this.emit({ kind: "feature", featureId: state.id })
+    return state
+  }
+
+  admission(id: string) {
+    const row = this.db.query("SELECT * FROM delivery_admission WHERE feature_id=?").get(id) as
+      { signed_record: string; dispatch: string; dispatch_owner: string | null; boundaries: string; generation: string; entry_id: string } | null
+    return row && { signed: JSON.parse(row.signed_record) as SignedAdmission, dispatch: row.dispatch, owner: row.dispatch_owner,
+      publication: JSON.parse(row.boundaries) as VerifiedCorrection["publication"], generation: row.generation, queue: row.entry_id }
+  }
+
+  bindCheckout(id: string, runId: string, worktree: string, branch: string): boolean {
+    return this.db.transaction(() => {
+      const state = this.getFeature(id)
+      const run = this.getRunById(runId)
+      if (!state?.admitted || state.status !== "running" || state.worktree !== null || state.branch !== null ||
+          run?.featureId !== id || run.status !== "running" || run.stepType !== "action" ||
+          state.jobs[run.jobId]?.currentStep !== run.stepId || !this.admission(id)) return false
+      return !!this.db.query("UPDATE feature SET state=? WHERE id=? RETURNING id").get(JSON.stringify({ ...state, worktree, branch }), id)
+    }).immediate()
+  }
+
+  deliveryGuard(id: string) {
+    const correction = this.clarification(id)
+    const start = this.admission(id)
+    if (!start) return correction
+    const { delivery, reserved, target } = start.signed.record
+    return { decision: correction?.decision ?? delivery, publication: start.publication, policyDigest: target.policyDigest,
+      workflowDigest: target.workflowDigest, scenarioDigest: contentDigest({ scenarios: delivery.request.scenarios, reserved }) }
+  }
+
+  claimDispatch(id: string, owner: string, generation: string, transition: Transition) {
+    const claimed = this.db.transaction(() => {
+      const state = this.getFeature(id)
+      if (!state?.admitted || state.status !== "running" || Object.keys(state.jobs).length ||
+          this.getQueueSettings(state.projectDir).paused || this.startProtection(state.projectDir) !== "protected") return false
+      if (!this.db.run(`UPDATE delivery_admission SET dispatch='claimed', dispatch_owner=? WHERE feature_id=? AND generation=?
+          AND dispatch='pending' AND entry_id IN (SELECT id FROM change_queue_entry WHERE feature_id=? AND status='running')`,
+          [owner, id, generation, id]).changes) return false
+      this.applyTransitionTx(id, { kind: "feature.start" }, transition)
+      return true
+    }).immediate()
+    if (claimed) this.emit({ kind: "transition", featureId: id })
+    return claimed
+  }
+
+  settleDispatch(id: string, owner: string, uncertain: boolean) {
+    const changed = this.db.transaction(() => {
+      if (!this.db.run(`UPDATE delivery_admission SET dispatch=? WHERE feature_id=? AND dispatch_owner=? AND dispatch='claimed'`,
+          [uncertain ? "uncertain" : "handled", id, owner]).changes) return false
+      if (uncertain) this.escalateOnce(id, "dispatch_uncertain", undefined, false)
+      return true
+    }).immediate()
+    if (changed) this.emit({ kind: "transition", featureId: id })
+    return changed
+  }
+
+  admit(signed: SignedAdmission, workflow: string, boundaries: VerifiedCorrection["publication"], validate: () => boolean): FeatureState | null {
+    const { target, authorization, delivery, title, prompt } = signed.record
+    const id = delivery.request.feature
+    const state = this.db.transaction(() => {
+      const entry = this.getQueueEntry(target.queue)
+      if (!entry || entry.status !== "starting" || entry.claimToken !== target.generation || entry.featureId !== null ||
+          entry.change !== target.change || entry.projectDir !== target.project || this.getQueueSettings(target.project).paused ||
+          this.startProtection(target.project) !== "protected" || this.getFeature(id) ||
+          this.db.query("SELECT 1 FROM delivery_admission WHERE authorization=? OR generation=?").get(authorization, target.generation) ||
+          !validate()) return null
+      const created = this.insertFeature({ projectDir: target.project, title, description: prompt, slug: target.change,
+        workflow, workflowDigest: target.workflowDigest, input: target.inputs }, id, true)
+      this.db.run(`INSERT INTO delivery_admission (feature_id, entry_id, authorization, generation, signed_record, boundaries, dispatch)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending')`, [id, entry.id, authorization, target.generation, JSON.stringify(signed), canonical(boundaries)])
+      if (!this.linkEntry(entry.id, target.generation, id)) throw new Error("Lost admission claim")
+      return created
+    }).immediate()
+    if (state) {
+      this.emit({ kind: "feature", featureId: state.id })
+      this.queueChanged()
+    }
     return state
   }
 
@@ -982,27 +1157,58 @@ export class Store implements RunnerSafetyStore {
    * every restart-recovery/duplicate-report guarantee depends on.
    */
   applyTransition(featureId: string, event: PipelineEvent, transition: Transition): void {
-    this.db.transaction(() => this.applyTransitionTx(featureId, event, transition))()
+    this.db.transaction(() => {
+      if (event.kind === "human.resumed" && this.legacyStartBlocked(featureId)) throw new Error("legacy_correction_required")
+      this.applyTransitionTx(featureId, event, transition)
+    }).immediate()
     this.emit({ kind: "transition", featureId })
   }
 
-  /**
-   * Reconciliation repair for legacy stranded records: a feature whose
-   * every job is terminal with at least one failure cannot reach
-   * `escalated` through any interpreter event (there is no running step
-   * left to fail), yet must not stay falsely `running`. This marks it
-   * escalated with the invariant reason and appends an audit entry —
-   * the only I/O repair path that bypasses the pure interpreter, and it
-   * is only invoked by the reconciler when the invariant check reports
-   * a stranded feature.
-   */
+  legacyStartBlocked(featureId: string): boolean {
+    const state = this.getFeature(featureId)
+    return !!state && !state.clarified && !state.admitted && this.startProtection(state.projectDir) !== "ordinary"
+  }
+
   markEscalated(featureId: string, reason: string): boolean {
+    return this.escalateOnce(featureId, reason)
+  }
+
+  stopPublication(featureId: string, runId: string, revision: number, reason = "evidence_missing"): boolean {
+    return this.escalateOnce(featureId, reason, { runId, revision })
+  }
+
+  private escalateOnce(featureId: string, reason: string, publication?: { runId: string; revision: number }, emit = true): boolean {
     const now = this.clock.now()
     const changed = this.db.transaction(() => {
       const row = this.db.query("SELECT status, state FROM feature WHERE id = ?").get(featureId) as { status: string; state: string } | null
       if (!row || row.status === "escalated" || row.status === "done" || row.status === "abandoned") return false
+      if (publication) {
+        const { runId, revision } = publication
+        const current = this.correctionIdentity(featureId)
+        const run = this.getRunById(runId)
+        if (row.status !== "running" || current?.revision !== revision || run?.featureId !== featureId || run.status !== "running" ||
+            current.state.jobs[run.jobId]?.currentStep !== run.stepId ||
+            !this.deliveryGuard(featureId)?.publication.some(b => b.job === run.jobId && b.step === run.stepId)) return false
+        const evidence = this.db.query("SELECT records FROM correction_evidence WHERE run_id=?").get(runId) as { records: string } | null
+        // A passing record commits before the publisher starts. A crash can hide its result.
+        const uncertain = evidence && !JSON.parse(evidence.records).some((record: string) => JSON.parse(record).outcome === "fail")
+        if (current.state.admitted) reason = uncertain ? "dispatch_uncertain" : reason
+        else reason = uncertain ? "The publication result is unknown. Check the remote repository." : "The checks blocked publication before dispatch."
+        this.db.run("UPDATE run SET status=?, reason=?, time_finished=? WHERE id=?", [uncertain ? "uncertain" : "failed", reason, now, runId])
+        this.revokeCredentialsForRun(runId, "run_concluded")
+      }
       const stateObj = JSON.parse(row.state) as Record<string, unknown>
       stateObj["status"] = "escalated"
+      if (stateObj.admitted) {
+        // A late worker result cannot resolve an escalation. Keep agent runs for the runner fence.
+        for (const active of this.listActiveRuns(featureId)) {
+          this.revokeCredentialsForRun(active.id, "run_concluded")
+          if (active.stepType !== "agent") {
+            this.db.run("UPDATE run SET status='uncertain', reason=?, time_finished=? WHERE id=? AND status='running'",
+              [reason, now, active.id])
+          }
+        }
+      }
       this.db.run(
         "UPDATE feature SET status = ?, escalation = ?, state = ?, time_updated = ? WHERE id = ?",
         ["escalated", reason, JSON.stringify(stateObj), now, featureId],
@@ -1014,7 +1220,7 @@ export class Store implements RunnerSafetyStore {
       )
       return true
     })()
-    if (changed) this.emit({ kind: "transition", featureId })
+    if (changed && emit) this.emit({ kind: "transition", featureId })
     return changed
   }
 
@@ -1068,6 +1274,7 @@ export class Store implements RunnerSafetyStore {
     const result = this.db.transaction((): "recovered" | "duplicate" | "stale_version" | "not_escalated" | "not_found" | "uncertainty_prerequisites" => {
       const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(featureId) as FeatureRow | null
       if (!row || targets.length === 0) return "not_found"
+      if (this.deliveryGuard(featureId)) return "uncertainty_prerequisites"
       if (options.idempotencyKey !== undefined && this.hasRecoverKey(featureId, options.idempotencyKey)) return "duplicate"
       if (row.status !== "escalated") return "not_escalated"
       if (options.expectedVersion !== undefined && options.expectedVersion !== row.time_updated) return "stale_version"
@@ -1198,7 +1405,113 @@ export class Store implements RunnerSafetyStore {
     return row?.notes ?? null
   }
 
-  private applyTransitionTx(featureId: string, event: PipelineEvent, transition: Transition): void {
+  correctionIdentity(feature: string) {
+    const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(feature) as FeatureRow | null
+    return row && { feature, project: row.project_dir, createdAt: row.time_created, revision: row.revision, epoch: row.guard_epoch,
+      recordedDigest: row.workflow_digest, state: toFeatureState(row) }
+  }
+
+  clarification(feature: string): VerifiedCorrection | null {
+    const row = this.db.query("SELECT receipt FROM feature_clarification WHERE feature_id = ?").get(feature) as { receipt: string } | null
+    return row ? JSON.parse(row.receipt) : null
+  }
+
+  recordPublicationEvidence(feature: string, revision: number, runId: string, verification: string, candidate: string, records: string[]) {
+    return records.length > 0 && this.db.run(`INSERT INTO correction_evidence(run_id, verification_id, candidate, records)
+      SELECT r.id, ?, ?, ? FROM run r JOIN feature f ON f.id=r.feature_id LEFT JOIN feature_clarification c ON c.feature_id=f.id
+      LEFT JOIN delivery_admission a ON a.feature_id=f.id
+      JOIN change_queue_entry q ON q.feature_id=f.id AND q.id=coalesce(a.entry_id,json_extract(c.receipt,'$.decision.request.queue'))
+      WHERE f.id=? AND f.revision=? AND f.status='running' AND r.id=? AND r.status='running' AND r.step_type='action'
+      AND q.status='running' AND NOT EXISTS (SELECT 1 FROM run WHERE feature_id=f.id AND status='running' AND id!=r.id)
+      ON CONFLICT DO NOTHING`, [verification, candidate, JSON.stringify(records), feature, revision, runId]).changes === 1
+  }
+
+  correctionIntent(feature: string): Decision[] {
+    const row = this.db.query("SELECT dispatch_intent FROM feature_clarification WHERE feature_id=?").get(feature) as { dispatch_intent: string } | null
+    return row ? JSON.parse(row.dispatch_intent) : []
+  }
+
+  finishCorrectionIntent(feature: string): void {
+    this.db.run("UPDATE feature_clarification SET dispatch_intent='[]' WHERE feature_id=?", [feature])
+  }
+
+  correctionReplay(feature: string, request: Pick<VerifiedCorrection, "caller" | "requestId" | "payloadDigest">): CorrectionResult | null {
+    const prior = this.db.query("SELECT receipt FROM feature_clarification WHERE request_id = ?").get(request.requestId) as { receipt: string } | null
+    if (!prior) return this.clarification(feature) ? { status: "already_corrected" } : null
+    const receipt: VerifiedCorrection = JSON.parse(prior.receipt)
+    return receipt.caller === request.caller && receipt.decision.request.feature === feature && receipt.payloadDigest === request.payloadDigest
+      ? { status: "duplicate", receipt } : { status: "request_conflict" }
+  }
+
+  hasOpenExecution(feature: string): boolean {
+    return !!this.db.query(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM run r WHERE r.feature_id = ?1 AND (
+        r.status='running' OR (r.status='uncertain' AND NOT EXISTS (SELECT 1 FROM runner_fence f WHERE f.run_id=r.id AND
+          f.resolved_at IS NOT NULL AND f.cleanup_state='confirmed_terminated' AND f.classification='no_effect')) OR
+        r.time_finished IS NULL OR r.pending_question IS NOT NULL OR
+        EXISTS (SELECT 1 FROM runner_binding WHERE run_id=r.id AND phase!='concluded') OR
+        EXISTS (SELECT 1 FROM runner_operation o WHERE o.run_id=r.id AND o.phase NOT IN ('completed','not_sent')
+          AND NOT (o.phase='unknown' AND r.status='uncertain' AND EXISTS (
+            SELECT 1 FROM correction_cleanup c JOIN runner_binding b ON b.run_id=c.run_id
+            WHERE c.run_id=r.id AND c.attempt=r.attempt AND c.daemon_generation=o.owner_generation
+              AND c.daemon_generation=b.daemon_generation AND c.process_generation=b.process_generation))) OR
+        EXISTS (SELECT 1 FROM runner_fence WHERE run_id=r.id AND (resolved_at IS NULL OR cleanup_state!='confirmed_terminated')) OR
+        EXISTS (SELECT 1 FROM run_credential WHERE run_id=r.id AND revoked_at IS NULL))) OR
+      EXISTS (SELECT 1 FROM answer_delivery WHERE feature_id=?1 AND status NOT IN ('delivered','cancelled')) OR
+      EXISTS (SELECT 1 FROM recovery_dispatch WHERE feature_id=?1 AND (status='unhandled' OR episode_closed=0)) OR
+      EXISTS (SELECT 1 FROM healing_episode WHERE feature_id=?1 AND status!='closed') OR
+      EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed')`).get(feature)
+  }
+
+  acceptCorrection(workflow: WorkflowDef, verified: VerifiedCorrection): CorrectionResult {
+    const { feature, project, queue } = verified.decision.request
+    const result = this.db.transaction((): CorrectionResult => {
+      const replay = this.correctionReplay(feature, verified)
+      if (replay) return replay
+      const current = this.correctionIdentity(feature)
+      if (!current || current.revision !== verified.revision) return { status: "stale_revision" }
+      const admission = this.admission(feature)
+      if (current.state.admitted || admission) {
+        if (!admission || !current.state.admitted || admission.dispatch !== "handled") return { status: "unsafe_state" }
+        const { target, delivery, reserved } = admission.signed.record
+        const allowed = new Set(delivery.request.scenarios.map(canonical))
+        const open = new Set(reserved.map(canonical))
+        if (queue !== target.queue || verified.workflowDigest !== target.workflowDigest || verified.policyDigest !== target.policyDigest ||
+            verified.scenarioDigest !== this.deliveryGuard(feature)?.scenarioDigest || verified.decision.request.contract !== delivery.request.contract ||
+            canonical(verified.publication) !== canonical(admission.publication) || !verified.decision.request.scenarios.every(s =>
+              allowed.has(canonical(s)) && (verified.decision.value === null || (delivery.value === null && open.has(canonical(s)))))) {
+          return { status: "unsafe_state" }
+        }
+      }
+      if (current.project !== project || (current.recordedDigest !== null && current.recordedDigest !== verified.workflowDigest) ||
+          !this.db.query(`SELECT 1 FROM change_queue_entry WHERE id=? AND feature_id=? AND project_dir=? AND status='running'`).get(queue, feature, project) ||
+          this.hasOpenExecution(feature) || this.getPendingRunAction(feature) || !verified.publication.length || verified.publication.some(({ job, step }) =>
+            this.db.query("SELECT 1 FROM run WHERE feature_id=? AND job_id=? AND step_id=?").get(feature, job, step))) {
+        return { status: "unsafe_state" }
+      }
+      const plan = planCorrection(workflow, current.state, verified.roots)
+      if (!plan) return { status: "unsafe_state" }
+      const now = this.clock.now()
+      for (const table of ["retry_episode", "resource_wait"]) {
+        this.db.run(`UPDATE ${table} SET status='closed', closed_reason='clarified', version=version+1, time_updated=?
+          WHERE feature_id=? AND status IN ('scheduled','waiting')`, [now, feature])
+      }
+      this.db.run(`INSERT INTO feature_clarification (feature_id, request_id, caller, payload_digest, policy_digest, receipt, dispatch_intent, time_created)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [feature, verified.requestId, verified.caller, verified.payloadDigest, verified.policyDigest,
+        JSON.stringify(verified), JSON.stringify(plan.decisions), now])
+      this.db.run("UPDATE feature SET workflow_digest=?, feedback=NULL WHERE id=?", [verified.workflowDigest, feature])
+      for (const job of Object.keys(plan.patch.jobs ?? {})) {
+        this.db.run("UPDATE finding SET historical=1 WHERE feature_id=? AND source_job_id=?", [feature, job])
+      }
+      this.applyTransitionTx(feature, { kind: "human.clarified", requestId: verified.requestId }, plan)
+      return { status: "accepted", receipt: verified }
+    })()
+    if (result.status === "accepted") this.emit({ kind: "transition", featureId: feature })
+    return result
+  }
+
+  private applyTransitionTx(featureId: string, event: TransitionEntry["event"], transition: Transition): void {
     const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(featureId) as FeatureRow | null
     if (!row) throw new Error(`conductor: feature ${featureId} not found`)
     const current = toFeatureState(row)
@@ -1739,6 +2052,13 @@ export class Store implements RunnerSafetyStore {
     ).changes > 0
   }
 
+  // Native sessions have no receiver-side operation key. Commit before the call to prevent lease replay.
+  submitProtectedAnswer(id: string, version: number, now: number): boolean {
+    return this.db.run(`UPDATE answer_delivery SET status='submitted', claimed_at=NULL, lease_expires_at=NULL,
+      version=version+1, time_updated=? WHERE id=? AND version=? AND status='claimed' AND lease_expires_at>?`,
+      [now, id, version, now]).changes > 0
+  }
+
   /**
    * ACP D5/D6: the delivery's outcome cannot be established (lost turn
    * response, restart). Terminal for automatic handling — retains
@@ -1755,7 +2075,13 @@ export class Store implements RunnerSafetyStore {
     ).changes > 0
   }
 
-  insertRun(input: {
+  insertRun(input: Parameters<Store["claimRun"]>[0]): string {
+    const id = this.claimRun(input, null)
+    if (!id) throw new Error("A corrected delivery requires a verified revision.")
+    return id
+  }
+
+  claimRun(input: {
     featureId: string
     jobId: string
     stepId: string
@@ -1764,9 +2090,33 @@ export class Store implements RunnerSafetyStore {
     sessionId?: string
     metadata?: RunActionMetadata
     binding?: Omit<Parameters<Store["bindRunnerTransport"]>[0], "runId">
-  }): string {
+  }, revision: number | null, epoch?: number): string | null {
     const id = randomUUID()
-    this.db.transaction(() => {
+    const claim = this.db.transaction(() => {
+      // A routine dispatch can race acceptance of a correction on another connection.
+      if (revision === null) {
+        const state = this.getFeature(input.featureId)
+        if (state?.clarified || state?.admitted || this.legacyStartBlocked(input.featureId)) return false
+      } else {
+        const current = this.correctionIdentity(input.featureId)
+        const job = current?.state.jobs[input.jobId]
+        // With an epoch the caller checked status and clarification only; parallel steps may advance the revision.
+        if (!current || !(current.state.clarified || current.state.admitted) ||
+            (epoch === undefined ? current.revision !== revision : current.epoch !== epoch || current.revision < revision) ||
+            !["running", "waiting_human"].includes(current.state.status) ||
+            job?.status !== "running" || job.currentStep !== input.stepId || job.steps[input.stepId]?.status !== "running" ||
+            this.getActiveRunForStep(input.featureId, input.jobId, input.stepId) ||
+            this.hasUnresolvedRunnerFence(input.featureId, input.jobId, input.stepId)) return false
+        // Hold the publication boundary from the run claim through its conclusion, including after restart.
+        const receipt = this.deliveryGuard(input.featureId)
+        if (!receipt) return false
+        const publishes = (target: { jobId: string; stepId: string }) =>
+          receipt.publication.some(b => b.job === target.jobId && b.step === target.stepId)
+        const active = this.listActiveRuns(input.featureId)
+        if (publishes(input)) {
+          if (input.stepType !== "action" || active.length || this.hasUnresolvedRunnerFence(input.featureId)) return false
+        } else if (active.some(publishes)) return false
+      }
       // Snapshot the feature's CURRENT cumulative `paused_ms` at
       // dispatch time — the streak-anchor baseline a first attempt's
       // pause accounting needs (see `pausedMsAtDispatch`'s doc comment).
@@ -1775,7 +2125,7 @@ export class Store implements RunnerSafetyStore {
       // durable, never a value that could race a concurrent pause/resume.
       const feature = this.db.query("SELECT paused_ms FROM feature WHERE id = ?").get(input.featureId) as { paused_ms: number } | null
       const now = this.clock.now()
-      const recoverNotes = this.getRecoverNotesForTarget(input.featureId, input.jobId, input.stepId)
+      const recoverNotes = typeof revision === "number" ? null : this.getRecoverNotesForTarget(input.featureId, input.jobId, input.stepId)
       this.db.run(
         `INSERT INTO run (id, feature_id, job_id, step_id, step_type, attempt, session_id, metadata, paused_ms_at_dispatch, time_started, time_last_activity, recover_notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1799,7 +2149,9 @@ export class Store implements RunnerSafetyStore {
         "UPDATE recovery_dispatch SET notes_consumed = 1 WHERE feature_id = ? AND job_id = ? AND step_id = ? AND episode_closed = 0",
         [input.featureId, input.jobId, input.stepId],
       )
-    })()
+      return true
+    })
+    if (!claim.immediate()) return null
     this.emit({ kind: "run", featureId: input.featureId })
     return id
   }
@@ -1898,6 +2250,7 @@ export class Store implements RunnerSafetyStore {
     options?: {
       /** Synchronous scoped authorization, inside the conclusion transaction. */
       readonly authorize?: () => void
+      readonly publication?: { featureId: string; revision: number }
       readonly review?: AcceptedReview
       readonly persistDecisions?: readonly Decision[]
       readonly retrySchedule?: {
@@ -1921,6 +2274,13 @@ export class Store implements RunnerSafetyStore {
     let episode: RetryEpisodeRecord | null = null
     const claimed = this.db.transaction(() => {
       options?.authorize?.()
+      if (options?.publication) {
+        const { featureId, revision } = options.publication
+        const current = this.correctionIdentity(featureId)
+        const run = this.getRunById(runId)
+        if (current?.revision !== revision || current.state.status !== "running" || run?.featureId !== featureId ||
+            current.state.jobs[run.jobId]?.currentStep !== run.stepId) return false
+      }
       const result = this.db.run(
         `UPDATE run SET status = ?, outputs = ?, reason = ?, failure_class = ?, failure_source = ?, failure_retry_hint_ms = ?,
                         completion_event = ?, completion_decisions = ?, action_handled = 0, time_finished = ?
@@ -1944,6 +2304,17 @@ export class Store implements RunnerSafetyStore {
       this.db.run("UPDATE answer_delivery SET status = 'cancelled', time_updated = ? WHERE run_id = ? AND status IN ('pending','claimed','submitted')", [this.clock.now(), runId])
       const run = this.db.query("SELECT feature_id, job_id, step_id FROM run WHERE id = ?").get(runId) as { feature_id: string; job_id: string; step_id: string } | null
       if (!run) return false
+      if (options?.publication && status === "succeeded" && this.deliveryGuard(run.feature_id)?.publication.some(
+        boundary => boundary.job === run.job_id && boundary.step === run.step_id && boundary.operation === "create")) {
+        const number = detail?.outputs?.number
+        const pr = Number(number)
+        const state = this.getFeature(run.feature_id)
+        if (!Number.isSafeInteger(pr) || pr < 1 || String(pr) !== number || state?.pr !== null ||
+            !this.db.query(`UPDATE feature SET pr=?, state=? WHERE id=? AND pr IS NULL RETURNING id`)
+              .get(pr, JSON.stringify({ ...state, pr }), run.feature_id)) {
+          throw new Error("Cannot bind the confirmed pull request to this delivery.")
+        }
+      }
       if (status === "succeeded") this.clearAttentionTx(run.feature_id, run.job_id, run.step_id, true)
       if (options?.review) {
         const review = options.review
@@ -2154,14 +2525,15 @@ export class Store implements RunnerSafetyStore {
    * at the read that feeds claiming, not merely at claim time, so a
    * reconcile pass never even considers a paused feature's due work.
    */
-  listDueRetryEpisodes(nowMs: number, limit = 50): RetryEpisodeRecord[] {
+  listDueRetryEpisodes(nowMs: number, limit = 50, featureId?: string): RetryEpisodeRecord[] {
     const rows = this.db.query(
       `SELECT retry_episode.* FROM retry_episode
        JOIN feature ON feature.id = retry_episode.feature_id
        WHERE retry_episode.status = 'scheduled' AND retry_episode.next_attempt_at <= ?
+         AND (? IS NULL OR retry_episode.feature_id = ?)
          AND feature.status != 'paused'
        ORDER BY retry_episode.next_attempt_at ASC LIMIT ?`,
-    ).all(nowMs, limit) as RetryEpisodeRow[]
+    ).all(nowMs, featureId ?? null, featureId ?? null, limit) as RetryEpisodeRow[]
     return rows.map(toRetryEpisodeRecord)
   }
 
@@ -2486,6 +2858,7 @@ export class Store implements RunnerSafetyStore {
 
   listFindings(featureId: string): FindingView[] {
     const rows = this.db.query("SELECT * FROM finding WHERE feature_id = ? ORDER BY seq").all(featureId) as Array<{
+      historical: number
       id: string
       step_id: string
       path: string
@@ -2504,6 +2877,7 @@ export class Store implements RunnerSafetyStore {
       reviewed_head: string | null
     }>
     return rows.map(row => ({
+      ...(row.historical === 1 ? { historical: true as const } : {}),
       blocking: row.blocking === null ? null : row.blocking === 1,
       acceptanceTests: JSON.parse(row.acceptance_tests) as string[],
       sourceJobId: row.source_job_id,
@@ -2529,8 +2903,8 @@ export class Store implements RunnerSafetyStore {
     if (featureIds.length === 0) return counts
     const rows = this.db.query(
       `SELECT feature_id, status, COUNT(*) AS total FROM finding
-       WHERE feature_id IN (${featureIds.map(() => "?").join(", ")})
-       GROUP BY feature_id, status`,
+        WHERE historical=0 AND feature_id IN (${featureIds.map(() => "?").join(", ")})
+        GROUP BY feature_id, status`,
     ).all(...featureIds) as Array<{ feature_id: string; status: "new" | "fixed" | "dismissed" | "reopened"; total: number }>
     for (const row of rows) {
       const existing = counts.get(row.feature_id) ?? { new: 0, fixed: 0, dismissed: 0, reopened: 0 }
@@ -2568,7 +2942,7 @@ export class Store implements RunnerSafetyStore {
   setFindingStatus(featureId: string, shortId: string, status: "new" | "fixed" | "dismissed" | "reopened", resolution?: string): boolean {
     const result = this.db.run(
       `UPDATE finding SET status = ?, resolution = COALESCE(?, resolution), synced = 0, time_updated = ?
-       WHERE id = ?`,
+       WHERE id = ? AND historical=0`,
       [status, resolution ?? null, this.clock.now(), `${featureId}:${shortId}`],
     )
     if (result.changes > 0) this.emit({ kind: "finding", featureId })
@@ -2583,7 +2957,7 @@ export class Store implements RunnerSafetyStore {
        WHERE feature_id = ? ORDER BY time_created DESC LIMIT ?`,
     ).all(featureId, limit) as Array<{ event: string; decisions: string; time_created: number }>
     return rows.map(row => ({
-      event: JSON.parse(row.event) as PipelineEvent,
+      event: JSON.parse(row.event) as TransitionEntry["event"],
       decisions: JSON.parse(row.decisions) as Decision[],
       time: row.time_created,
     }))
@@ -2625,6 +2999,21 @@ export class Store implements RunnerSafetyStore {
   getRunnerBinding(runId: string): RunnerBindingRecord | null {
     const row = this.db.query("SELECT * FROM runner_binding WHERE run_id = ?").get(runId) as RunnerBindingRow | null
     return row ? toRunnerBindingRecord(row) : null
+  }
+
+  getRunnerBindingBySessionRef(sessionRef: string): RunnerBindingRecord | null {
+    const row = this.db.query("SELECT * FROM runner_binding WHERE session_ref = ?").get(sessionRef) as RunnerBindingRow | null
+    return row ? toRunnerBindingRecord(row) : null
+  }
+
+  /** Running attempts bound to one profile of one transport — the
+   *  per-profile concurrency limit for transports without local processes. */
+  countRunningBoundRuns(transport: RunnerTransport, profileId: string): number {
+    const row = this.db.query(
+      `SELECT COUNT(*) AS n FROM runner_binding b JOIN run r ON r.id = b.run_id
+       WHERE b.transport = ? AND b.profile_id = ? AND r.status = 'running'`,
+    ).get(transport, profileId) as { n: number }
+    return row.n
   }
 
   /** Attach the adapter's opaque session/process identity once `session/new`
@@ -2784,6 +3173,55 @@ export class Store implements RunnerSafetyStore {
         AND (f.classification IS NULL OR f.classification = 'unsafe') LIMIT 1`).get(featureId) !== null
   }
 
+  attemptReleased(feature: string, runId: string): boolean {
+    return !this.db.query(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM resource_wait WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM retry_episode WHERE feature_id=?1 AND status='claimed') OR
+      EXISTS (SELECT 1 FROM run WHERE feature_id=?1 AND status='running') OR
+      EXISTS (SELECT 1 FROM run_credential WHERE run_id=?2 AND revoked_at IS NULL) OR
+      EXISTS (SELECT 1 FROM answer_delivery WHERE run_id=?2 AND status NOT IN ('delivered','cancelled'))`).get(feature, runId)
+  }
+
+  confirmStoppedAttempt(target: { feature: string; runId: string; attempt: number; daemonGeneration: number; processGeneration: number },
+    revision: number, caller: string, requestId: string): boolean {
+    const { feature, runId } = target
+    const changed = this.db.transaction(() => {
+      const identity = this.correctionIdentity(feature)
+      if (identity?.revision !== revision || identity.state.status !== "paused") return false
+      if (!this.attemptReleased(feature, runId)) return false
+      const binding = this.getRunnerBinding(runId)
+      if (binding?.transport === "acp") {
+        const fence = this.getFence(runId)
+        const evidence = fence?.evidence
+        if (binding.remoteSessionId !== null || this.getRunById(runId)?.sessionId !== null ||
+            fence?.cleanupState !== "confirmed_terminated" || evidence?.sessionBound !== false ||
+            evidence.promptLeftPrepared !== false || evidence.pendingAnswerDelivery !== false) return false
+      }
+      const now = this.clock.now()
+      const updated = this.db.run(`UPDATE runner_fence SET cleanup_state='confirmed_terminated', resolved_at=?, resolution_note=?,
+        classification='no_effect', classified_at=? WHERE run_id=? AND resolved_at IS NULL AND (classification IS NULL OR classification='no_effect')
+        AND EXISTS (SELECT 1 FROM run r JOIN runner_binding b ON b.run_id=r.id WHERE r.id=runner_fence.run_id
+          AND r.feature_id=? AND r.attempt=? AND r.status='uncertain' AND r.pending_question IS NULL
+          AND b.phase='fenced' AND b.daemon_generation=? AND b.process_generation=?)
+        AND NOT EXISTS (SELECT 1 FROM run_credential WHERE run_id=runner_fence.run_id AND revoked_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM answer_delivery WHERE run_id=runner_fence.run_id AND status NOT IN ('delivered','cancelled'))`,
+        [now, JSON.stringify({ caller, requestId }), now, runId, feature, target.attempt, target.daemonGeneration, target.processGeneration])
+      if (!updated.changes) return false
+      // Keep unknown writes in the audit log. Only this verified attempt can retire them.
+      this.db.run(`INSERT INTO correction_cleanup(run_id,attempt,daemon_generation,process_generation,caller,request_id,time_created)
+        VALUES(?,?,?,?,?,?,?)`, [runId, target.attempt, target.daemonGeneration, target.processGeneration, caller, requestId, now])
+      this.db.run("UPDATE runner_binding SET phase='concluded', time_updated=? WHERE run_id=?", [now, runId])
+      // Only retire the fence notification that has no effect. Keep any escalation pending.
+      this.db.run(`UPDATE run SET action_handled=1 WHERE id=? AND action_handled=0
+        AND json_extract(completion_event,'$.kind')='step.execution_unknown'
+        AND json_array_length(completion_decisions)=1 AND json_extract(completion_decisions,'$[0].kind')='noop'`, [runId])
+      this.db.run("UPDATE feature SET time_updated=? WHERE id=?", [now, feature])
+      return true
+    })()
+    if (changed) this.emit({ kind: "run", featureId: feature })
+    return changed
+  }
+
   recordRunnerCleanup(runId: string, state: RunnerCleanupState): void {
     this.db.run("UPDATE runner_fence SET cleanup_state = ? WHERE run_id = ? AND resolved_at IS NULL", [state, runId])
   }
@@ -2809,11 +3247,13 @@ export class Store implements RunnerSafetyStore {
     readonly expiresAt?: number
   }): RunCredentialRecord {
     const id = randomUUID()
-    this.db.run(
+    const issued = this.db.run(
       `INSERT INTO run_credential (id, run_id, attempt, process_generation, token_hash, issued_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [id, input.runId, input.attempt, input.processGeneration, input.tokenHash, input.issuedAt, input.expiresAt ?? null],
+       SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM run WHERE id=? AND status='running' AND attempt=?)`,
+      [id, input.runId, input.attempt, input.processGeneration, input.tokenHash, input.issuedAt, input.expiresAt ?? null,
+        input.runId, input.attempt],
     )
+    if (issued.changes !== 1) throw new Error("The attempt is no longer active.")
     return {
       id, runId: input.runId, attempt: input.attempt, processGeneration: input.processGeneration,
       tokenHash: input.tokenHash, issuedAt: input.issuedAt, expiresAt: input.expiresAt ?? null,
@@ -3636,7 +4076,7 @@ export class Store implements RunnerSafetyStore {
       if (result.changes === 0) return false
       this.logQueueTransition(id, "waiting", "starting", state.reason, now)
       return true
-    }).immediate()
+    }).immediate() && (this.queueChanged(), true)
   }
 
   /** `starting → running`, only while the claim token matches. */
@@ -3661,7 +4101,7 @@ export class Store implements RunnerSafetyStore {
    * not-yet-invalid entry that would be started again.
    */
   failClaim(id: string, token: string, state: QueueEntryState & { kind: "invalid" }, now: number = this.clock.now()): boolean {
-    return this.db.transaction(() => {
+    const changed = this.db.transaction(() => {
       const result = this.db.run(
         `UPDATE change_queue_entry SET status = 'invalid', reason = ?, state = ?, claim_token = NULL, claimed_at = NULL, time_updated = ?
          WHERE id = ? AND status = 'starting' AND claim_token = ?`,
@@ -3671,6 +4111,8 @@ export class Store implements RunnerSafetyStore {
       this.logQueueTransition(id, "starting", "invalid", state.reason, now)
       return true
     }).immediate()
+    if (changed) this.queueChanged()
+    return changed
   }
 
   /** `starting → waiting`, only while the claim token matches; the next plan re-evaluates the entry. */
@@ -3684,7 +4126,7 @@ export class Store implements RunnerSafetyStore {
       if (result.changes === 0) return false
       this.logQueueTransition(id, "starting", "waiting", "claim released", now)
       return true
-    }).immediate()
+    }).immediate() && (this.queueChanged(), true)
   }
 
   /**

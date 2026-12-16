@@ -23,6 +23,9 @@ export interface FindingCounts {
 /** Shape shared by list items and the detail — the list keeps a per-job
  *  summary, the detail replaces `jobs` with the full runtime. */
 export interface FeatureBase {
+  readonly protectedStart?: boolean
+  readonly dispatch?: string
+  readonly startRefusal?: string
   readonly id: string
   readonly title: string
   readonly slug: string
@@ -176,6 +179,8 @@ export type InputDef =
   | { readonly type: InputType; readonly presence: "optional"; readonly default: string | number | boolean }
 
 export interface WorkflowProjection {
+  readonly protectedStart?: boolean
+  readonly refusals?: readonly { change: string; reason: string }[]
   readonly name: string
   readonly stale: boolean
   readonly jobs: Readonly<

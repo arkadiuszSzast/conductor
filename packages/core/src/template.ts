@@ -11,7 +11,7 @@
  * string by design (round 1 has no previous round).
  */
 
-import { evaluate, parseExpression } from "./expression.ts"
+import { collectPaths, evaluate, parseExpression } from "./expression.ts"
 import type { EvalContext, Value } from "./expression.ts"
 import type { Feedback, FeatureState, JobRuntime, StepRuntime, WorkflowDef } from "./types.ts"
 
@@ -81,7 +81,21 @@ export function buildEvalContext(
 
   const needs: Record<string, { outputs: Readonly<Record<string, string>> }> = {}
   for (const dependencyId of job?.needs ?? []) {
-    needs[dependencyId] = { outputs: onlyStrings(state.jobs[dependencyId]?.outputs ?? {}) }
+    const outputs = { ...onlyStrings(state.jobs[dependencyId]?.outputs ?? {}) }
+    // Preparation can copy the original request into a job output. Keep the
+    // stored result for audit, but do not replay that advice after correction.
+    if (state.clarified) {
+      for (const [key, template] of Object.entries(workflow.jobs[dependencyId]?.outputs ?? {})) {
+        if (Object.hasOwn(outputs, key) && extractExpressions(template).some(source => {
+          const parsed = parseExpression(source)
+          return !parsed.ok || collectPaths(parsed.expr).some(([root, field]) =>
+            root === "feature" && (field === "title" || field === "description"))
+        })) {
+          outputs[key] = state.slug
+        }
+      }
+    }
+    needs[dependencyId] = { outputs }
   }
 
   return {
@@ -89,9 +103,9 @@ export function buildEvalContext(
     steps,
     needs,
     feature: {
-      title: state.title,
+      title: state.clarified ? state.slug : state.title,
       slug: state.slug,
-      description: state.description ?? "",
+      description: state.clarified ? "" : state.description ?? "",
       pr: state.pr,
     },
     ...(feedback ? { feedback } : {}),

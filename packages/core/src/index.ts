@@ -1,6 +1,6 @@
 export const name = "@conductor/core" as const
 
-export { interpret, isTerminal } from "./interpret.ts"
+export { interpret, isTerminal, planCorrection } from "./interpret.ts"
 export {
   buildEvalContext,
   extractExpressions,

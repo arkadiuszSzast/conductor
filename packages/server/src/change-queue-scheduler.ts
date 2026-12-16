@@ -17,13 +17,16 @@ import type { QueueDiagnostic, QueueEntry, QueueEntryState, FeatureStatus } from
 import { deriveChangeStart } from "../../../plugins/openspec/change-start.ts"
 import type { Clock, Logger } from "./ports.ts"
 import type { WorkflowResolver } from "./workflow-registry.ts"
-import type { StartFeatureInput, StartFeatureResult } from "./engine.ts"
+import type { Engine, StartFeatureInput, StartFeatureResult } from "./engine.ts"
 import type { QueueEntryRecord, Store } from "./store.ts"
 import { reconcileStartingEntries } from "./change-queue-reconcile.ts"
+import { lockBusy } from "./correction-lock.ts"
 import { diagnoseUnstartable, knownChanges, type ChangeQueueSourcePort } from "./change-queue-sources.ts"
 
 /** The one engine method the scheduler uses. `Engine` satisfies this structurally. */
 export interface QueueEngine {
+  admitQueued?: Engine["admitQueued"]
+  revokeStartClaim?: Engine["revokeStartClaim"]
   startFeature(projectDir: string, input: StartFeatureInput): Promise<StartFeatureResult>
 }
 
@@ -135,6 +138,10 @@ export class ChangeQueueScheduler {
   private async run(): Promise<ChangeQueueTickResult> {
     const { store, log } = this.deps
     this.recover()
+    for (const entry of store.listStartingEntries()) {
+      if (!entry.claimToken || store.startProtection(entry.projectDir) !== "protected") continue
+      await this.deps.engine.revokeStartClaim?.(entry.projectDir, entry.id, entry.claimToken).catch(() => false)
+    }
     const projects: QueueProjectResult[] = []
     for (const projectDir of store.listQueuedProjects()) {
       try {
@@ -239,6 +246,16 @@ export class ChangeQueueScheduler {
       return { kind: "skipped" }
     }
 
+    const protection = store.startProtection(projectDir)
+    if (protection !== "ordinary") {
+      const result = protection === "unknown" ? "project_identity_unknown" :
+        await engine.admitQueued?.(projectDir, record.id, record.change, token)
+          .catch(error => lockBusy(error) ? "busy" as const : "authority_unavailable" as const) ?? "authority_unavailable"
+      // Another process holds the project lock. This proves nothing about the start, so the claim waits for revocation.
+      if (result === "busy") return { kind: "skipped" }
+      if (typeof result === "string") return { kind: "failed", failure: this.fail(projectDir, record, token, result) }
+      return { kind: "started", record: { entryId: record.id, change: record.change, featureId: result.id } }
+    }
     let result: StartFeatureResult
     try {
       const proposal = await sources.readProposal(projectDir, record.change)

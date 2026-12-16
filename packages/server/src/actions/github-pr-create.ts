@@ -14,6 +14,21 @@ export const githubPrCreate: ActionHandler = async (ctx, deps) => {
 
   const args = ["gh", "pr", "create", "--title", title, "--body", body, "--base", base, "--head", head, ...(draft ? ["--draft"] : [])]
   const create = await deps.process.exec(args, { cwd: ctx.workdir })
+  if (ctx.verifiedHead !== undefined && (create.code === 0 || /already exists/i.test(create.output))) {
+    const number = create.code === 0 ? /\/pull\/(\d+)$/.exec(create.stdout.trim())?.[1] : undefined
+    if (create.code === 0 && !number) return { status: "failed", error: "The pull request number is unknown." }
+    const view = await deps.process.exec(["gh", "pr", "view", number ?? head, "--json",
+      "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository"], { cwd: ctx.workdir })
+    try {
+      const pr = JSON.parse(view.stdout)
+      if (view.code === 0 && pr.state === "OPEN" && pr.isCrossRepository === false && pr.headRefOid === ctx.verifiedHead &&
+          pr.headRefName === head && pr.baseRefName === base && Number.isSafeInteger(pr.number) && pr.number > 0 &&
+          (!number || String(pr.number) === number) && typeof pr.url === "string" && pr.url.endsWith(`/pull/${pr.number}`)) {
+        return { status: "succeeded", outputs: { number: pr.number, url: pr.url } }
+      }
+    } catch { /* No confirmation. */ }
+    return { status: "failed", error: "Cannot confirm the pull request for the verified commit." }
+  }
   if (create.code === 0) {
     const match = /\/pull\/(\d+)/.exec(create.stdout)
     if (!match?.[1]) {

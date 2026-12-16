@@ -35,6 +35,7 @@ for await (const line of lines) {
     spawn("/bin/sh", ["-c", "trap '' TERM; while :; do sleep 1; done"], {
       stdio: "ignore",
     }).unref()
+    if (process.argv.includes("--lose-create-response")) continue
     respond(request.id, { sessionId: "fake-session-with-descendant", modes: { currentModeId: "build", availableModes: [{ id: "build", name: "Build" }] } })
   } else if (request.method === "session/prompt") {
     // Never resolves on its own — the test drives cleanup via abort()/

@@ -116,6 +116,9 @@ export interface AgentStep extends StepBase {
    *  engine heal an uncertain execution automatically instead of
    *  escalating. Absent means false. Never allowed with `interactive`. */
   readonly replaySafe?: boolean
+  /** Template for the session's working directory (e.g. the feature
+   *  worktree). Absent means the job's working directory. */
+  readonly cwd?: string
   /** Silence budget for THIS step's runs, in milliseconds — overrides
    *  the engine-wide TTL. Absent means the engine default governs. */
   readonly ttlMs?: number
@@ -233,6 +236,8 @@ export interface TriggerEvent {
 }
 
 export interface FeatureState {
+  readonly admitted?: true
+  readonly clarified?: true
   readonly id: string
   readonly title: string
   readonly slug: string
@@ -276,6 +281,8 @@ export interface StepRuntime {
 // ---------------------------------------------------------------------------
 
 export type PipelineEvent =
+  | { readonly kind: "publication.failed_check"; readonly jobId: string; readonly stepId: string;
+      readonly gate: { job: string; step: string; outcome: string }; readonly reason: string }
   | { readonly kind: "feature.start" }
   /** A step finished its work. `outcome` selects the route from the step's
    *  `outcomes` map (default `"done"`); `outputs` are the step's named
@@ -370,6 +377,7 @@ export interface Feedback {
  * absent field means "leave it alone", which no empty value can express.
  */
 export interface Patch {
+  readonly clarified?: true
   readonly status?: FeatureStatus
   readonly jobs?: Readonly<Record<string, JobPatch>>
 }

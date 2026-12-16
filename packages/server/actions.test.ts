@@ -1,7 +1,14 @@
-import { describe, expect, it } from "bun:test"
+import { afterAll, describe, expect, it } from "bun:test"
 import { gitWorktree } from "./src/actions/git-worktree.ts"
 import { gitWorktreeRemove } from "./src/actions/git-worktree-remove.ts"
 import { gitPush } from "./src/actions/git-push.ts"
+import { publishFromMirror } from "./src/correction-publisher.ts"
+import { gitInspection } from "./src/correction-inspection.ts"
+import { featureState } from "../core/testing.ts"
+import { realProcessRunner } from "./src/process.ts"
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { githubPrCreate } from "./src/actions/github-pr-create.ts"
 import { githubAwaitChecks } from "./src/actions/github-await-checks.ts"
 import { githubPrMerge } from "./src/actions/github-pr-merge.ts"
@@ -145,6 +152,12 @@ describe("git/worktree", () => {
 })
 
 describe("git/worktree-remove", () => {
+  it("does not report absence if Git cannot list worktrees", async () => {
+    const process_ = new FakeProcess()
+    process_.handlers = [() => fail()]
+    expect(await gitWorktreeRemove(ctx({ path: "/candidate" }), deps(process_))).toMatchObject({ status: "failed" })
+    expect(process_.calls).toHaveLength(1)
+  })
   it("removes an existing worktree, argv-only, honouring force", async () => {
     const process_ = new FakeProcess()
     const porcelain = "worktree /repo-worktrees/feat-x\nHEAD abc\nbranch refs/heads/feat/x\n"
@@ -169,6 +182,187 @@ describe("git/worktree-remove", () => {
 })
 
 describe("git/push", () => {
+  const fixture = mkdtempSync(join(tmpdir(), "private-mirror-"))
+  afterAll(() => rmSync(fixture, { recursive: true, force: true }))
+  writeFileSync(join(fixture, "config"), "[core]\n bare = true\n")
+  const mirror = { directory: fixture, repository: "org/project", branch: "feat/x", base: "main", feature: "f", token: "fixture" }
+  const mirrorConfig = () => ok("core.bare\ntrue\0")
+  const publication = { operation: "push" as const, branch: mirror.branch, base: mirror.base, feature: "f", runId: "r",
+    verifiedHead: "e".repeat(40), verifiedRemoteHead: null, pr: null }
+  it("rejects redirected or missing mirror configuration before starting a process", async () => {
+    const outer = mkdtempSync(join(fixture, "outer-"))
+    const linked = mkdtempSync(join(fixture, "linked-"))
+    symlinkSync(join(fixture, "config"), join(linked, "config"))
+    const shared = mkdtempSync(join(fixture, "shared-"))
+    writeFileSync(join(shared, "config"), "[core]\n bare = true\n")
+    writeFileSync(join(shared, "commondir"), "..\n")
+    const alias = join(fixture, "alias")
+    symlinkSync(fixture, alias)
+    const runner = new FakeProcess()
+    for (const directory of [outer, linked, shared, alias]) {
+      expect((await publishFromMirror(runner, { ...mirror, directory }, publication)).ok).toBe(false)
+    }
+    expect(runner.calls).toHaveLength(0)
+  })
+  it("publishes to a temporary Git repository without running hooks and rejects stale leases", async () => {
+    const root = mkdtempSync(join(tmpdir(), "publisher-"))
+    const directory = mkdtempSync(join(root, "mirror.git-"))
+    const destination = join(root, "destination.git")
+    const marker = join(root, "hook-ran")
+    const git = async (...args: string[]) => {
+      const result = await realProcessRunner.exec(["git", ...args], { cwd: root, exactEnv: true, env: {
+        PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_NOSYSTEM: "1" } })
+      if (result.code !== 0) throw new Error(result.stderr)
+      return result.stdout.trim()
+    }
+    try {
+      await git("init", "-q", "-b", mirror.branch, "agent")
+      const commit = async (label: string) => {
+        await git("-C", "agent", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", label)
+        return git("-C", "agent", "rev-parse", "HEAD")
+      }
+      const first = await commit("first")
+      const second = await commit("second")
+      const third = await commit("third")
+      await git("clone", "--no-local", "--bare", "agent", directory)
+      await git("-C", directory, "remote", "remove", "origin")
+      await git("init", "--bare", destination)
+      for (const dir of [directory, join(root, "agent/.git")]) {
+        writeFileSync(join(dir, "hooks/pre-push"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o700 })
+      }
+      const offline: ProcessRunner = {
+        async shell() { throw new Error("No shell") },
+        async exec(args, options) {
+          if (args[0] !== "git" || options.cwd !== directory) throw new Error("Unexpected invocation")
+          const local = args.map(arg => arg === "https://github.com/org/project.git" ? destination :
+            arg === "protocol.https.allow=always" ? "protocol.file.allow=always" : arg)
+          if (local.includes("push") && local[local.indexOf("--") + 1] !== destination) throw new Error("No network")
+          return realProcessRunner.exec(local, options)
+        },
+      }
+      const push = async (verifiedHead: string, verifiedRemoteHead: string | null) => {
+        await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, verifiedHead)
+        return (await publishFromMirror(offline, { ...mirror, directory }, { ...publication, verifiedHead, verifiedRemoteHead })).ok
+      }
+      const state = featureState({}, { id: "f", branch: mirror.branch, worktree: join(root, "agent") })
+      const target = { ...state, repository: mirror.repository }
+      const inspect = gitInspection(target, realProcessRunner, { ...offline, exec: (args, options) => {
+        if (options.cwd !== "/" || !args.includes("ls-remote") || !args.includes("https://github.com/org/project.git")) throw new Error("Unexpected reader")
+        return offline.exec(args, { ...options, cwd: directory })
+      } }, async (head, remoteHead) => ({ contract: "a".repeat(64), queue: "q", scenarios: [], reserved: [],
+        unpublished: remoteHead === null, stopped: true, isolated: true,
+        publication: { reviewedHead: head, remoteHead, archiveMatches: true, base: "main", pr: null } }))
+      expect(await inspect(state)).toMatchObject({ head: third, clean: true, remote: "absent" })
+      expect(await inspect({ ...state, branch: "other" })).toBeNull()
+      let attestations = 0
+      for (const [code, stdout] of [[128, ""], [0, ""], [2, "unexpected"], [0, `${third}\trefs/heads/another\n`]] as const) {
+        const unavailable = gitInspection(target, realProcessRunner, { ...offline,
+          exec: async () => ({ code, stdout, stderr: "", output: stdout }) }, async () => { attestations++; return null })
+        expect(await unavailable(state)).toBeNull()
+      }
+      expect(attestations).toBe(0)
+      await git("-C", "agent", "switch", "--detach", third)
+      expect(await inspect(state)).toBeNull()
+      await git("-C", "agent", "switch", mirror.branch)
+      const dirty = join(root, "agent/untracked")
+      writeFileSync(dirty, "work")
+      expect((await inspect(state))?.clean).toBe(false)
+      rmSync(dirty)
+      for (const key of ["http.proxy", "url.https://example.invalid/.insteadOf", "include.path", "http.sslVerify"]) {
+        await git("-C", directory, "config", key, key === "http.sslVerify" ? "false" : "https://example.invalid/")
+        expect(await push(first, null)).toBe(false)
+        await git("-C", directory, "config", "--unset", key)
+      }
+      expect(await push(first, null)).toBe(true)
+      expect(await inspect(state)).toMatchObject({ remote: "present", publication: { remoteHead: first } })
+      expect(await push(second, first)).toBe(true)
+      expect(await push(third, first)).toBe(false)
+      expect(await push(first, second)).toBe(false)
+      expect(await git("-C", destination, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(second)
+      await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, second)
+      const gh: ProcessRunner = { ...offline, async exec(args, options) {
+        if (args[0] !== "gh") return offline.exec(args, options)
+        if (args[2] === "merge") {
+          expect(args.at(-1)).toBe(second)
+          await git("-C", directory, "update-ref", `refs/heads/${mirror.branch}`, third)
+          await git("-C", destination, "update-ref", `refs/heads/${mirror.branch}`, first)
+          return ok()
+        }
+        const merged = args.at(-1)?.includes("mergeCommit")
+        return ok(JSON.stringify({ number: 42, headRefOid: second, headRefName: mirror.branch, baseRefName: mirror.base,
+          state: merged ? "MERGED" : "OPEN", isCrossRepository: false, mergeCommit: merged ? { oid: "c".repeat(40) } : null }))
+      } }
+      expect((await publishFromMirror(gh, { ...mirror, directory }, { ...publication, operation: "merge", pr: 42,
+        verifiedHead: second, verifiedRemoteHead: second, resolveThreads: false, deleteBranch: true })).ok).toBe(true)
+      expect(await git("-C", directory, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(third)
+      expect(await git("-C", destination, "rev-parse", `refs/heads/${mirror.branch}`)).toBe(first)
+      expect(existsSync(marker)).toBe(false)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it("keeps credentials out of local checks and pushes only from the publisher mirror", async () => {
+    const process_ = new FakeProcess()
+    process_.handlers = [mirrorConfig, () => ok("true"), () => ok(publication.verifiedHead), () => ok(), () => ok(publication.verifiedHead), () => ok()]
+    const untrusted = { ...publication, workdir: "/agent", remote: "other", env: { GIT_DIR: "/agent" } }
+    expect(await publishFromMirror(process_, mirror, untrusted)).toEqual({ ok: true, outputs: { sha: publication.verifiedHead } })
+    for (const { command, options } of process_.calls) {
+      expect(options.cwd).toBe(mirror.directory)
+      expect(options.exactEnv).toBe(true)
+      expect(options.env?.GIT_DIR).toBe(mirror.directory)
+      expect(command).toContain("core.hooksPath=/dev/null")
+      expect(options.env?.GH_TOKEN).toBe(command.includes("push") ? mirror.token : undefined)
+    }
+    expect(process_.argv().at(-1)?.slice(-2)).toEqual(["https://github.com/org/project.git", `${publication.verifiedHead}:refs/heads/feat/x`])
+  })
+  it("checks the merged PR before deleting only the verified branch revision", async () => {
+    const info = { number: 42, headRefOid: publication.verifiedHead, headRefName: mirror.branch, baseRefName: mirror.base, isCrossRepository: false }
+    for (const change of [{}, { number: 43 }, { headRefName: "other" }, { baseRefName: "other" }, { isCrossRepository: true }, { mergeCommit: null }]) {
+      const process_ = new FakeProcess()
+      process_.handlers = [mirrorConfig, () => ok("true"), () => ok(publication.verifiedHead), () => ok(JSON.stringify({ ...info, state: "OPEN" })),
+        () => ok(), () => ok(JSON.stringify({ ...info, state: "MERGED", mergeCommit: { oid: "c".repeat(40) }, ...change }))]
+      const result = await publishFromMirror(process_, mirror, { ...publication, operation: "merge", pr: 42,
+        verifiedRemoteHead: publication.verifiedHead, resolveThreads: false, deleteBranch: true })
+      const valid = Object.keys(change).length === 0
+      expect(result.ok).toBe(valid)
+      expect(process_.argv()[4]?.slice(-2)).toEqual(["--match-head-commit", publication.verifiedHead])
+      expect(process_.calls.length).toBe(valid ? 8 : 6)
+      if (valid) {
+        const ref = `refs/heads/${mirror.branch}`
+        expect(process_.argv()[6]?.slice(-4)).toEqual([`--force-with-lease=${ref}:${publication.verifiedHead}`, "--", "https://github.com/org/project.git", `:${ref}`])
+        expect(process_.argv()[7]?.slice(-5)).toEqual(["update-ref", "--no-deref", "-d", ref, publication.verifiedHead])
+      }
+    }
+  })
+  it("rejects a checkout, stale mirror or retargeted PR before any write", async () => {
+    for (const failure of ["checkout", "stale", "retargeted"]) {
+      const process_ = new FakeProcess()
+      process_.handlers = [mirrorConfig, () => ok(failure === "checkout" ? "false" : "true"), () => ok(failure === "stale" ? "b".repeat(40) : publication.verifiedHead),
+        () => ok(JSON.stringify({ number: 42, state: "OPEN", headRefOid: publication.verifiedHead, headRefName: mirror.branch,
+          baseRefName: "other", isCrossRepository: false }))]
+      expect((await publishFromMirror(process_, mirror, { ...publication, operation: "merge", pr: 42,
+        verifiedRemoteHead: publication.verifiedHead })).ok).toBe(false)
+      expect(process_.argv().some(args => args.includes("merge") || args.includes("push") || args.includes("graphql"))).toBe(false)
+    }
+  })
+  it("requires the observed remote and refuses a divergent update", async () => {
+    const verifiedHead = "a".repeat(40)
+    for (const old of [null, "b".repeat(40), "c".repeat(40)]) {
+      const process_ = new FakeProcess()
+      const divergent = old?.startsWith("c")
+      process_.handlers = [() => ok(), () => ok(verifiedHead), () => divergent ? fail(1, "diverged") : ok(), () => ok()]
+      const result = await gitPush(ctx({ branch: "feat/x", set_upstream: false }, { verifiedHead, verifiedRemoteHead: old }), deps(process_))
+      const push = process_.argv().find(argv => argv.includes("push"))
+      if (divergent) expect(push).toBeUndefined()
+      else expect(push).toContain(`--force-with-lease=refs/heads/feat/x:${old ?? ""}`)
+      expect(result.status).toBe(divergent ? "failed" : "succeeded")
+    }
+  })
+  it("refuses to push a branch that changed after verification", async () => {
+    const process_ = new FakeProcess()
+    process_.handlers = [() => ok(), () => ok("b".repeat(40))]
+    const result = await gitPush(ctx({ branch: "feat/x" }, { verifiedHead: "a".repeat(40) }), deps(process_))
+    expect(result.status).toBe("failed")
+    expect(process_.argv().some(argv => argv.includes("push"))).toBe(false)
+  })
   const sha = "a".repeat(40)
 
   it("pins the requested branch despite a different checkout and movement during push", async () => {
@@ -220,6 +414,19 @@ describe("git/push", () => {
 })
 
 describe("github/pr-create", () => {
+  it("checks new and existing requests against the exact repository, branches and commit", async () => {
+    const verifiedHead = "a".repeat(40)
+    const pr = { number: 42, url: "https://github.com/o/r/pull/42", state: "OPEN", headRefOid: verifiedHead,
+      headRefName: "feat/x", baseRefName: "main", isCrossRepository: false }
+    for (const existing of [false, true]) {
+      for (const change of [{}, { headRefOid: "b".repeat(40) }, { isCrossRepository: true }, { baseRefName: "other" }, { state: "CLOSED" }]) {
+        const process_ = new FakeProcess()
+        process_.handlers = [() => existing ? fail(1, "already exists") : ok(pr.url), () => ok(JSON.stringify({ ...pr, ...change }))]
+        const result = await githubPrCreate(ctx({ title: "T", head: "feat/x" }, { verifiedHead }), deps(process_))
+        expect(result.status).toBe(Object.keys(change).length ? "failed" : "succeeded")
+      }
+    }
+  })
   it("creates a PR and parses the number from the printed URL", async () => {
     const process_ = new FakeProcess()
     process_.handlers = [() => ok("https://github.com/o/r/pull/42\n")]
@@ -300,10 +507,17 @@ describe("github/await-checks", () => {
     expect(result.status).toBe("succeeded")
   })
 
-  it.each(["before", "during"])("fails when PR head moves %s observation", async when => {
-    const result = await githubAwaitChecks(ctx(inputs), deps(observation([check("build"), check("test")], [], when === "before" ? old : sha, old)))
-    expect(result.status).toBe("failed")
-    if (result.status === "failed") expect(result.error).toContain("head moved")
+  it.each(["before", "during"])("waits out a lagging PR head %s observation, then fails if it stays moved", async when => {
+    const moved = () => observation([check("build"), check("test")], [], when === "before" ? old : sha, old)
+    const first = await githubAwaitChecks(ctx(inputs), deps(moved(), undefined, () => 0))
+    expect(first).toEqual({ status: "pending", nextPollMs: 10000, state: { deadline: 60000, sha, headSince: 0 } })
+    if (first.status !== "pending") return
+    const settled = await githubAwaitChecks(ctx(inputs, { resume: first.state }), deps(observation([check("build"), check("test")]), undefined, () => 10000))
+    expect(settled.status).toBe("succeeded")
+    const longInputs = { ...inputs, timeout_minutes: 60 }
+    const stale = await githubAwaitChecks(ctx(longInputs, { resume: { deadline: 3_600_000, sha, headSince: 0 } }), deps(moved(), undefined, () => 120_000))
+    expect(stale.status).toBe("failed")
+    if (stale.status === "failed") expect(stale.error).toContain("head moved")
   })
 
   it("accepts latest status contexts, but requires both producers when names collide", async () => {
@@ -341,6 +555,17 @@ describe("github/await-checks", () => {
 })
 
 describe("github/pr-merge", () => {
+  it("pins the reviewed commit and refuses an unrelated prior merge", async () => {
+    const verifiedHead = "a".repeat(40)
+    for (const headRefOid of [verifiedHead, "b".repeat(40)]) {
+      const process_ = new FakeProcess()
+      process_.handlers = [() => fail(1, "already merged"), () => ok(JSON.stringify({ number: 9, headRefName: "local", baseRefName: "main",
+        isCrossRepository: false, state: "MERGED", headRefOid, mergeCommit: { oid: "c".repeat(40) } }))]
+      const result = await githubPrMerge(ctx({ pr: 9, branch: "local", base: "main", resolve_threads: false, delete_branch: false }, { verifiedHead }), deps(process_))
+      expect(process_.argv()[0]).toEqual(["gh", "pr", "merge", "9", "--squash", "--match-head-commit", verifiedHead])
+      expect(result.status).toBe(headRefOid === verifiedHead ? "succeeded" : "failed")
+    }
+  })
   it("merges with the requested method, resolves the sha, then deletes the branch best-effort", async () => {
     const process_ = new FakeProcess()
     process_.handlers = [

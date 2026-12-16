@@ -748,6 +748,10 @@ export class DataSource {
       else this.refreshHealth()
       return
     }
+    if (frame.change.kind === "queue") {
+      for (const project of this.workflows.keys()) void this.refetchWorkflow(project)
+      return
+    }
     this.queue(frame.change)
   }
 

@@ -394,6 +394,20 @@ jobs:
     expect(listed.features.map(f => f.id)).toEqual([featureId])
   })
 
+  it("explains protected starts and shows a refused queue entry without a feature", async () => {
+    const h = await makeHarness()
+    const store = h.daemon.store
+    expect(store.enrollProject(h.project)).toBe(true)
+    expect(await h.run("start", "Direct", "--project", h.project)).not.toBe(EXIT.ok)
+    expect(h.err.join("\n")).toContain("project queue")
+    const entry = store.addEntry(h.project, "sample")
+    expect(store.claimEntry(entry.id, "test")).toBe(true)
+    expect(store.failClaim(entry.id, "test", { kind: "invalid", reason: "authority_unavailable",
+      diagnostics: [{ kind: "start-failed", changes: ["sample"], message: "authority_unavailable" }] })).toBe(true)
+    expect(await h.run("status", "--project", h.project)).toBe(EXIT.ok)
+    expect(h.out.join("\n")).toContain("sample: authority_unavailable")
+  })
+
   it("status maps an unknown feature to the not-found exit code", async () => {
     const h = await makeHarness()
     expect(await h.run("status", "nope")).toBe(EXIT.notFound)
@@ -1077,7 +1091,7 @@ describe("CLI: daemon config parsing", () => {
       heartbeatIntervalMs: 250,
       changeQueueIntervalMs: 90_000,
       createDatabaseDirectory: false,
-      engine: { runTtlMs: 1000, busySilenceNudgeMs: 500, nudgeIdleCycles: 2, maxNudges: 3 },
+      engine: { runTtlMs: 1000, busySilenceNudgeMs: 500, nudgeIdleCycles: 2, maxNudges: 3, reportSettleMs: 5000 },
       actions: { bundledPath: "/actions", localPaths: ["/more"] },
       plugins: { enabled: false, disabled: ["openspec"], paths: ["/opt/conductor-plugins"] },
     })
@@ -1087,7 +1101,7 @@ describe("CLI: daemon config parsing", () => {
       heartbeatIntervalMs: 250,
       changeQueueIntervalMs: 90_000,
       createDatabaseDirectory: false,
-      engine: { runTtlMs: 1000, busySilenceNudgeMs: 500, nudgeIdleCycles: 2, maxNudges: 3 },
+      engine: { runTtlMs: 1000, busySilenceNudgeMs: 500, nudgeIdleCycles: 2, maxNudges: 3, reportSettleMs: 5000 },
       actions: { bundledPath: "/actions", localPaths: ["/more"] },
     })
     expect(config.api).toEqual({

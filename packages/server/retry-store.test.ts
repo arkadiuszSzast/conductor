@@ -40,6 +40,16 @@ function failure(overrides: Partial<FailureEnvelope> = {}): FailureEnvelope {
 // ---------------------------------------------------------------------------
 
 describe("retry episodes: scheduling", () => {
+  it("selects only the reconciled feature before applying the batch limit", () => {
+    const [a, b] = ["a", "b"].map((slug, index) => {
+      const feature = store.createFeature({ title: slug, slug, projectDir: "/p", workflow: "wf" })
+      return store.scheduleRetry({ featureId: feature.id, jobId: "same", stepId: "same",
+        attempts: 1, startedAt: 1000, nextAttemptAt: 2000 + index, delayMs: 1000 + index, scheduleSource: "backoff",
+        maxAttempts: 5, maxElapsedMs: 60000, failure: failure() })!
+    })
+    expect(store.listDueRetryEpisodes(3000, 1, b!.featureId)).toEqual([b!])
+    expect(store.listDueRetryEpisodes(3000, 1, a!.featureId)).toEqual([a!])
+  })
   it("schedules a retry episode and reads it back as the open episode for its target", () => {
     const feature = store.createFeature({ title: "F", slug: "f", projectDir: "/p", workflow: "wf" })
     const episode = store.scheduleRetry({

@@ -91,7 +91,10 @@ describe("2.1: migration from current schema / empty DB", () => {
       runMigrations(db, migrations.slice(0, index))
       const prior = new Store(db)
       const feature = prior.createFeature({ title: "Migration", slug: "migration", projectDir: "/fixture", workflow: "wf" })
-      const runId = prior.insertRun({ featureId: feature.id, jobId: "main", stepId: "work", stepType: "agent", attempt: 1 })
+      // Seed the pre-0022 schema without the current admission checks.
+      const runId = "migration-run"
+      db.run(`INSERT INTO run (id, feature_id, job_id, step_id, step_type, attempt, time_started, time_last_activity)
+        VALUES (?, ?, 'main', 'work', 'agent', 1, 100, 100)`, [runId, feature.id])
       prior.appendRunLog(runId, [{ source: "step", text: "preserve audit" }])
       prior.setRunQuestion(runId, "preserve question")
       expect(prior.acceptAnswer(runId, "preserve answer").kind).toBe("accepted")

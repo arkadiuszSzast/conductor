@@ -1051,6 +1051,116 @@ export const migrations: readonly Migration[] = [
       db.run("CREATE INDEX idx_notification_feature ON notification_outbox(feature_id, kind, channel, time_sent)")
     },
   },
+  {
+    id: "0028_runner_binding_opencode",
+    up(db) {
+      // SQLite cannot alter a CHECK constraint in place: rebuild the table
+      // with the widened transport set, copying every row unchanged.
+      db.run(`
+        CREATE TABLE runner_binding_new (
+          run_id              TEXT PRIMARY KEY REFERENCES run(id) ON DELETE CASCADE,
+          transport           TEXT NOT NULL CHECK(transport IN ('native','acp','opencode')),
+          profile_id          TEXT,
+          config_digest       TEXT,
+          directory           TEXT NOT NULL,
+          daemon_generation   INTEGER NOT NULL,
+          session_ref         TEXT UNIQUE,
+          remote_session_id   TEXT,
+          process_generation  INTEGER NOT NULL DEFAULT 0,
+          phase               TEXT NOT NULL DEFAULT 'active' CHECK(phase IN ('active','fenced','concluded')),
+          time_created        INTEGER NOT NULL,
+          time_updated        INTEGER NOT NULL
+        )
+      `)
+      db.run(`INSERT INTO runner_binding_new (run_id, transport, profile_id, config_digest, directory, daemon_generation,
+                session_ref, remote_session_id, process_generation, phase, time_created, time_updated)
+              SELECT run_id, transport, profile_id, config_digest, directory, daemon_generation,
+                session_ref, remote_session_id, process_generation, phase, time_created, time_updated FROM runner_binding`)
+      db.run("DROP TABLE runner_binding")
+      db.run("ALTER TABLE runner_binding_new RENAME TO runner_binding")
+      db.run("CREATE INDEX idx_runner_binding_generation ON runner_binding(daemon_generation)")
+    },
+  },
+  {
+    id: "0029_feature_clarification",
+    up(db) {
+      addColumn(db, "feature", "workflow_digest", "TEXT")
+      addColumn(db, "finding", "historical", "INTEGER NOT NULL DEFAULT 0 CHECK(historical IN (0,1))")
+      addColumn(db, "feature", "revision", "INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)")
+      db.run(`CREATE TRIGGER feature_revision AFTER UPDATE ON feature
+        WHEN NEW.revision = OLD.revision BEGIN
+          UPDATE feature SET revision = OLD.revision + 1 WHERE id = NEW.id;
+        END`)
+      db.run(`CREATE TABLE feature_clarification (
+        feature_id TEXT NOT NULL PRIMARY KEY REFERENCES feature(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL UNIQUE,
+        caller TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        dispatch_intent TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      )`)
+      db.run(`CREATE TABLE correction_cleanup (
+        run_id TEXT PRIMARY KEY NOT NULL REFERENCES runner_fence(run_id),
+        attempt INTEGER NOT NULL,
+        daemon_generation INTEGER NOT NULL,
+        process_generation INTEGER NOT NULL,
+        caller TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      )`)
+      db.run(`CREATE TABLE correction_evidence (
+        run_id TEXT PRIMARY KEY NOT NULL REFERENCES run(id),
+        verification_id TEXT NOT NULL UNIQUE,
+        candidate TEXT NOT NULL,
+        records TEXT NOT NULL
+      )`)
+    },
+  },
+  {
+    id: "0030_protected_project",
+    up(db) {
+      db.run(`CREATE TABLE protected_project (
+        project_dir TEXT PRIMARY KEY NOT NULL,
+        directory_id TEXT NOT NULL UNIQUE,
+        enrolled_at INTEGER NOT NULL
+      )`)
+    },
+  },
+  {
+    id: "0031_delivery_admission",
+    up(db) {
+      db.run(`CREATE TABLE delivery_admission (
+        feature_id TEXT PRIMARY KEY NOT NULL REFERENCES feature(id),
+        entry_id TEXT NOT NULL UNIQUE REFERENCES change_queue_entry(id),
+        authorization TEXT NOT NULL UNIQUE,
+        generation TEXT NOT NULL UNIQUE,
+        signed_record TEXT NOT NULL,
+        boundaries TEXT NOT NULL,
+        dispatch_owner TEXT,
+        dispatch TEXT NOT NULL CHECK(dispatch IN ('pending','claimed','handled','uncertain'))
+      )`)
+    },
+  },
+  {
+    // Parallel steps bump the row revision. A handoff guard depends only on status, escalation and the clarification.
+    id: "0032_feature_guard_epoch",
+    up(db) {
+      addColumn(db, "feature", "guard_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(guard_epoch >= 0)")
+      // One trigger moves both counters, so a status change costs one revision like any other update.
+      db.run("DROP TRIGGER feature_revision")
+      db.run(`CREATE TRIGGER feature_revision AFTER UPDATE ON feature
+        WHEN NEW.revision = OLD.revision BEGIN
+          UPDATE feature SET revision = OLD.revision + 1,
+            guard_epoch = NEW.guard_epoch + (NEW.status IS NOT OLD.status OR NEW.escalation IS NOT OLD.escalation)
+          WHERE id = NEW.id;
+        END`)
+      db.run(`CREATE TRIGGER clarification_guard_epoch AFTER INSERT ON feature_clarification BEGIN
+          UPDATE feature SET guard_epoch = guard_epoch + 1 WHERE id = NEW.feature_id;
+        END`)
+    },
+  },
 ]
 
 function validateMigrations(ordered: readonly Migration[]): void {

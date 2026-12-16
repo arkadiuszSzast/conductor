@@ -283,13 +283,14 @@ export function resolveTarget(target: StartTarget | null, workflow: WorkflowReso
   return {
     projectDir: target.projectDir,
     projectLabel: target.projectLabel,
-    submittable: true,
+    submittable: !cached.workflow.protectedStart,
     workflowName: cached.workflow.name,
     staleWarning: cached.workflow.stale
       ? `last valid workflow snapshot in use${cached.workflow.diagnostics.length > 0 ? ` — ${cached.workflow.diagnostics.join("; ")}` : ""}`
       : null,
-    unavailableReason: null,
-    inputs: cached.workflow.inputs,
+    unavailableReason: cached.workflow.protectedStart ? ["Use the project queue to start an approved change.",
+      ...(cached.workflow.refusals ?? []).map(item => `${item.change}: ${item.reason}`)].join(" ") : null,
+    inputs: cached.workflow.protectedStart ? {} : cached.workflow.inputs,
     refreshError,
     canRetryWorkflow: refreshFailed,
   }
