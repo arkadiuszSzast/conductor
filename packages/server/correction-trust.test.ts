@@ -608,7 +608,8 @@ for (const cleanup of ["confirmed", "wrong-head", "not-removed"]) test(`repair r
     const repeated = store.getFeature("f")!
     expect(repeated.status).toBe("waiting_human")
     expect(repeated.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
-    expect(repeated.jobs.approval?.steps.confirm?.outputs.prompt).toContain("repair-once")
+    expect(repeated.jobs.approval?.steps.confirm?.outputs.prompt).toBe("Check the revised work.")
+    expect(store.deliveryGuard("f")?.decision.request.reference).toBe("repair-once")
     expect(repeated.jobs.review?.reruns.review).toBe(1)
     install(caller.entry)
     expect(await engine.approve("f", "Invalid review")).toContain("Cannot verify")
@@ -990,6 +991,7 @@ for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) tes
       await engine.resume("f")
     }
     expect(store.getFeature("f")?.status).toBe("waiting_human")
+    expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.prompt).toBe("Check the revision.")
     approved = mode !== "withdrawn"
     await engine.approve("f", "First review")
     await engine.settleActions()
@@ -1002,6 +1004,7 @@ for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) tes
     }
     expect(store.getFeature("f")?.status).toBe("waiting_human")
     expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
+    expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.prompt).toBe("Check the revision.")
     expect(local.pushes()).toBe(0)
     await engine.approve("f", "Review after repair")
     await engine.settleActions()

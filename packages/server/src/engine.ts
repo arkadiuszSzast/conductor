@@ -484,9 +484,8 @@ export class Engine {
     const context = buildEvalContext(snapshot.workflow, state, jobId, feedback)
     const rendered = renderTemplate(step.prompt, context)
     for (const error of rendered.errors) log.log(`feature=${state.slug} gate=${jobId}/${stepId}: ${error}`)
-    const receipt = store.deliveryGuard(featureId)
-    const prompt = receipt ? `${rendered.text}\n\nOwner decision:\n${JSON.stringify(receipt.decision)}` : rendered.text
-    store.mergeStepOutputs(featureId, jobId, stepId, { prompt })
+    // Gate outputs also reach the board. Keep the decision in the delivery guard.
+    store.mergeStepOutputs(featureId, jobId, stepId, { prompt: rendered.text })
   }
 
   // ------------------------------------------------------------- execution
