@@ -26,6 +26,22 @@ The authority must check both approvals at their original revisions. The start s
 
 Isolate the decision service, evidence service, reader and publisher from workers. Only the publisher can use publication credentials. Require independent results for every scenario on the exact commit before each publication.
 
+## Host composition
+
+`deliveryHost(config)` in `@conductor/server` builds the protected delivery from `DaemonConfig.delivery`. `validDeliveryHostConfig` refuses an incomplete configuration. The daemon holds no role key.
+
+- **Role services.** Run the authority, executor, inspector and publisher as separate services, each in its own account and with its own Ed25519 key. Each service listens on a Unix socket. The daemon reaches the sockets only through the pinned host client. The client path and its SHA-256 digest are part of the configuration.
+- **Replies.** The daemon accepts a reply only if it is signed by the configured key of that role and bound to the role, the project, the request digest and a fresh nonce.
+- **Requests.** Each service accepts only requests that the daemon signed with its request key (`requestKey`), each nonce once and only within 60 s. Store the request key as a PKCS#8 Ed25519 file with mode `0600`, owned by the daemon account and outside every worker root. Register its public key with the `request` operation. A service refuses an unsigned, foreign, stale or replayed request.
+- **Lock wait.** Set `lockWaitMs` between 1 and 60000. Two daemons on one store then serialize on the project lock. Contention does not escalate a delivery: a handoff waits and retries, and the scheduler leaves the start for a later tick. The lock directory is private to the daemon account. A STOP process must run as that account to share the lock.
+- **Inspector.** The inspector reads only objects that passed `fsck` into its private mirror. It reads a bundle of the candidate branch and never trusts worktree metadata. Before checkout it proves the approved base and the package tree from the mirror.
+- **Executor.** Each command runs in its own cgroup. Termination is confirmed only when the cgroup is empty.
+- **Authority.** If the authority is unreachable, the delivery escalates with `authority_unavailable`. A signed `false` withdraws the approval. An unreachable authority at start parks the entry as `invalid` with `authority_unavailable`.
+
+Removing the admit key from the trust file escalates every admitted delivery with `contract_changed`, because each handoff verifies the admission signature again. Rotate by adding the new key first. Remove the old key only after the in-flight deliveries end.
+
+After the merge step succeeds, the queue can mark the entry `merged` before cleanup runs. A confirmed merge step with a recorded `merged_sha` keeps the delivery valid for the remaining steps.
+
 ## Recovery
 
 Read `GET /v1/projects/queue?dir=…` and the feature detail after reconnect. Use `conductor status --project <directory>` for a project summary.

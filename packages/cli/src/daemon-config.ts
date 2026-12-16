@@ -247,7 +247,7 @@ export function assembleDaemonConfig(raw: unknown): DaemonFileConfig {
   if (runners && apiAuth.mode !== "bearer") throw new UsageError('"runners" requires "auth.mode: bearer"')
   const delivery = raw["delivery"]
   if (delivery !== undefined && (!validDeliveryHostConfig(delivery) || apiAuth.mode !== "bearer")) {
-    throw new UsageError('"delivery" requires "auth.mode: bearer", absolute paths, SHA-256 client digests and four distinct signers')
+    throw new UsageError('"delivery" requires "auth.mode: bearer", absolute paths, SHA-256 client digests, four distinct signers, a request key and lockWaitMs 1..60000')
   }
   return {
     daemon: {

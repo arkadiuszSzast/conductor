@@ -83,7 +83,9 @@ Sign the UTF-8 bytes of canonical JSON `["conductor/v1", operation, project, key
 
 For older features, the independent launch signature covers `{version:1, feature, createdAt, workflowDigest}`. The digest identifies the original workflow bytes, action versions and manifest digests. The current checkout cannot prove the original version.
 
-The host must supply the same trusted environment to the API and engine. It must serialize execution and publication. It must independently verify the approved package, scenario list, archive, remote state and reviewed commit. Only the separate publisher can write to the remote repository.
+The host must supply the same trusted environment to the API and engine. It must serialize execution and publication.
+
+Parallel jobs update the feature row, so its `revision` changes often. A handoff, a run claim, a human gate and a resume compare the guard epoch instead. The epoch changes only with the status, the escalation or a newly accepted clarification. A publication claim still requires the exact `revision`. It must independently verify the approved package, scenario list, archive, remote state and reviewed commit. Only the separate publisher can write to the remote repository.
 
 The verifier must return fresh evidence for every approved scenario on each publication attempt. Each record binds the feature, contract, decision revision, candidate SHA, verification ID, scenario, assertion, result and artifact digest. The daemon checks the artifact bytes and the clarified value. A changed commit requires new evidence.
 

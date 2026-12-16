@@ -15,4 +15,4 @@
 - [x] 2.3 [test] Exercise races, withdrawal, STOP, missing providers, aliases, precommit crashes, uncertain dispatch, client feedback and legacy behavior.
 - [x] 2.4 [test] Prove refusal, repair, clarification and publication with temporary authorities and local repositories.
 - [x] 2.5 [docs] Describe enrollment, isolation and failure recovery.
-- [ ] 2.6 [review] Review the implementation against the approved design and test results.
+- [x] 2.6 [review] Review the implementation against the approved design and test results. (Independent review: 0 blockers, 5 major and 9 minor findings; majors fixed in f46c721, parallel-step guard in 2e120b8.)
