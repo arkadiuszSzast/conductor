@@ -840,7 +840,8 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(
           200,
           {
-            ...(project && store.startProtection(project) === "protected" ? { protectedStart: true, refusals: queueRefusals(project) } : {}),
+            ...(project && store.startProtection(project, resolveWorkflow(project)?.projectDir ?? project) === "protected"
+              ? { protectedStart: true, refusals: queueRefusals(project) } : {}),
             features: records.map(record => ({
               ...record.state,
               ...protectionView(record.state),

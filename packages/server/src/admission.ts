@@ -80,11 +80,16 @@ export async function admissionFailure(store: Store, env: CorrectionEnvironment,
       !["pending", "claimed", "handled"].includes(start.dispatch)) return "contract_changed"
   const { target, delivery, title, prompt } = start.signed.record
   const entry = store.getQueueEntry(start.queue)
-  if (!entry || entry.featureId !== id || entry.status !== "running" || entry.projectDir !== state.projectDir ||
+  // The queue marks the entry merged once the change reaches the default branch. Only a confirmed merge step allows that.
+  const merged = entry?.status === "merged" && start.publication.some(b => b.operation === "merge" &&
+    state.jobs[b.job]?.steps[b.step]?.status === "succeeded" && /^[a-f0-9]{40,64}$/.test(String(state.jobs[b.job]?.steps[b.step]?.outputs.merged_sha ?? "")))
+  if (!entry || entry.featureId !== id || (entry.status !== "running" && !merged) || entry.projectDir !== state.projectDir ||
       state.projectDir !== snapshot.projectDir || delivery.request.feature !== id || state.title !== title ||
       state.description !== prompt || canonical(state.input) !== canonical(target.inputs) ||
       store.startProtection(state.projectDir) !== "protected") return "contract_changed"
-  if (await authority.current(JSON.parse(canonical(start.signed.record))) !== true) return "approval_withdrawn"
+  let approved: boolean
+  try { approved = await authority.current(JSON.parse(canonical(start.signed.record))) === true } catch { return "authority_unavailable" }
+  if (!approved) return "approval_withdrawn"
   const live = env.workflow(state.projectDir)
   const loaded = env.providers.load(env.policyPath, snapshot, target.policyDigest)
   if (!loaded || !env.publisher) return "authority_unavailable"

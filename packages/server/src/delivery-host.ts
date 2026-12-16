@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path"
-import { realpathSync } from "node:fs"
+import { createPrivateKey } from "node:crypto"
+import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import type { FeatureState } from "@conductor/core"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import type { Admission, AdmissionAuthority, AdmissionTarget, SignedAdmission } from "./admission.ts"
@@ -18,10 +19,13 @@ export interface DeliveryHostConfig {
   readonly providerClient: { readonly path: string; readonly digest: string }
   readonly hostClient: { readonly path: string; readonly digest: string }
   readonly signers: { readonly authority: string; readonly executor: string; readonly inspector: string; readonly publisher: string }
+  /** The daemon's request key: a PKCS#8 Ed25519 file readable only by the daemon account, and its registered key id. */
+  readonly requestKey: { readonly id: string; readonly path: string }
   readonly locks: string
   /** Every project, worktree, state and runner home directory. Trusted files never live below them. */
   readonly excluded: readonly string[]
-  readonly lockWaitMs?: number
+  /** How long a handoff waits for another daemon on the same store, 1..60000 ms. */
+  readonly lockWaitMs: number
 }
 
 const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
@@ -35,7 +39,9 @@ export function validDeliveryHostConfig(value: unknown): value is DeliveryHostCo
     !!c.signers && ["authority", "executor", "inspector", "publisher"].every(role =>
       typeof (c.signers as Record<string, unknown>)[role] === "string") &&
     new Set(Object.values(c.signers)).size === 4 && Array.isArray(c.excluded) && c.excluded.every(absolute) &&
-    c.providerClient.path !== c.hostClient.path
+    c.providerClient.path !== c.hostClient.path && !!c.requestKey && absolute(c.requestKey.path) &&
+    typeof c.requestKey.id === "string" && c.requestKey.id.trim().length > 0 &&
+    Number.isSafeInteger(c.lockWaitMs) && c.lockWaitMs > 0 && c.lockWaitMs <= 60000
 }
 
 // Production composition for protected delivery. Every external fact arrives as a
@@ -48,10 +54,21 @@ export function deliveryHost(config: DeliveryHostConfig, process: ProcessRunner,
   return (registry: WorkflowRegistry, store: Store): CorrectionEnvironment => {
     const trust = new CorrectionTrust(config.keys, excluded)
     return composeDelivery(registry, store, { trust, policy: config.policy, now,
-      channel: new HostChannel(trust, process, config.hostClient, config.signers),
+      channel: new HostChannel(trust, process, config.hostClient, config.signers, () => requestKey(config.requestKey, excluded)),
       providers: new CorrectionProviders(trust, new ProviderClient(trust, process, config.providerClient), excluded, true),
-      lock: correctionLock(config.locks, config.lockWaitMs ?? 0) })
+      lock: correctionLock(config.locks, config.lockWaitMs) })
   }
+}
+
+// Read for every request so rotation needs no restart. Only the daemon account may read the file.
+function requestKey(key: DeliveryHostConfig["requestKey"], excluded: readonly string[]) {
+  const stat = lstatSync(key.path)
+  if (!isAbsolute(key.path) || realpathSync(key.path) !== key.path || !stat.isFile() || stat.nlink !== 1 ||
+      stat.uid !== globalThis.process.geteuid?.() || (stat.mode & 0o077) !== 0 ||
+      excluded.some(root => key.path === root || key.path.startsWith(root + "/"))) throw new Error("Unprotected request key")
+  const parsed = createPrivateKey({ key: readFileSync(key.path), format: "der", type: "pkcs8" })
+  if (parsed.asymmetricKeyType !== "ed25519") throw new Error("Request key must be Ed25519")
+  return { keyId: key.id, key: parsed }
 }
 
 export interface DeliveryParts {
@@ -70,14 +87,16 @@ export function composeDelivery(registry: WorkflowRegistry, store: Store, parts:
     const ask = async (role: Parameters<HostChannel["call"]>[0], project: string, request: unknown) => {
       try { return await channel.call(role, project, request) } catch { return null }
     }
+    // An unreachable authority throws, so callers report authority_unavailable rather than a refusal or a withdrawal.
+    const decide = (project: string, request: unknown) => channel.call("authority", project, request)
     const authority: AdmissionAuthority = {
       exclusive: (project, work) => lock(`project:${project}`, work),
       async issue(target: AdmissionTarget) {
-        const reply = await ask("authority", target.project, { kind: "issue", target }) as SignedAdmission | null
+        const reply = await decide(target.project, { kind: "issue", target }) as SignedAdmission | null
         return reply && typeof reply === "object" ? reply : null
       },
       async current(record: Admission) {
-        return bool(await ask("authority", record.target.project, { kind: "current", record }))
+        return bool(await decide(record.target.project, { kind: "current", record }))
       },
       async revokeClaim(project, queue, generation) {
         return bool(await ask("authority", project, { kind: "revokeClaim", queue, generation }))

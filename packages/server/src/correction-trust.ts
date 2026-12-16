@@ -3,12 +3,12 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, sep } from "node:path"
 
 export type HostRole = "authority" | "executor" | "inspector" | "publisher"
-type Operation = "correct" | "cleanup" | "launch" | "policy" | "admit" | "decision" | "evidence" | HostRole
+type Operation = "correct" | "cleanup" | "launch" | "policy" | "admit" | "decision" | "evidence" | "request" | HostRole
 // A principal signs for one class only. Consent and evidence never share a signer.
-const classes: Record<Operation, "consent" | "evidence" | "administration" | "publication"> = {
+const classes: Record<Operation, "consent" | "evidence" | "administration" | "publication" | "daemon"> = {
   admit: "consent", correct: "consent", cleanup: "consent", decision: "consent", authority: "consent",
   evidence: "evidence", launch: "evidence", executor: "evidence", inspector: "evidence",
-  policy: "administration", publisher: "publication",
+  policy: "administration", publisher: "publication", request: "daemon",
 }
 export interface Signature {
   keyId: string

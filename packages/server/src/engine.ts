@@ -33,6 +33,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { createHash, randomUUID } from "node:crypto"
 import { admissionFailure, admitQueued, recoverClaim } from "./admission.ts"
+import { lockBusy } from "./correction-lock.ts"
 import { prepareReview, renderFixPack, validateReview, type AcceptedReview, type ReviewReport } from "./review.ts"
 import { REPORT_REJECTED_PREFIX } from "./run-reporting.ts"
 import { isAbsolute, join } from "node:path"
@@ -86,6 +87,7 @@ import type { WorkflowResolver, WorkflowSnapshot } from "./workflow-registry.ts"
 import { RunnerOperationError, type Clock, type Logger, type ProcessRunner, type ProviderTurnError, type SessionClient } from "./ports.ts"
 import type { ActionExecutor } from "./action-host.ts"
 import { scenarioDigest } from "./correction.ts"
+import { canonical } from "./correction-trust.ts"
 import { publishCorrected } from "./correction-publication.ts"
 import { actionBindingsForReconciler } from "./workflow-reservation.ts"
 import type { ResolvedActionBinding } from "./workflow-reservation.ts"
@@ -856,14 +858,24 @@ export class Engine {
     }
     if (!authority || !corrections) { store.markEscalated(id, "authority_unavailable"); return null }
     let started: { result: Promise<T> } | null = null
+    const clarified = canonical(store.clarification(id))
+    // Contention with another daemon on the same store sends nothing; wait for it before reporting the authority lost.
+    const exclusive = async <R>(work: () => Promise<R>): Promise<R> => {
+      for (let attempt = 1; ; attempt++) {
+        try { return await authority.exclusive(current.project, work) } catch (error) {
+          if (!lockBusy(error) || attempt >= 3) throw error
+        }
+      }
+    }
     try {
-      started = await authority.exclusive(current.project, async () => {
+      started = await exclusive(async () => {
         const snapshot = this.deps.workflows(current.project)
         const failure = snapshot ? await admissionFailure(store, corrections, authority, id, snapshot) : "authority_unavailable"
         if (failure) { store.markEscalated(id, failure); return null }
+        // Unrelated steps update the row; a correction needs a pause and replaces the clarification record.
         const latest = store.correctionIdentity(id)
         const run = store.getRunById(runId)
-        if (!latest || latest.revision !== current.revision || !["running", "waiting_human"].includes(latest.state.status) ||
+        if (!latest || canonical(store.clarification(id)) !== clarified || !["running", "waiting_human"].includes(latest.state.status) ||
             run?.featureId !== id || run.status !== "running" || latest.state.jobs[run.jobId]?.currentStep !== run.stepId) return null
         const result = send()
         void result.catch(() => {})

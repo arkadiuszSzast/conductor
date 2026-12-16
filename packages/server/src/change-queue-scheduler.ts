@@ -20,6 +20,7 @@ import type { WorkflowResolver } from "./workflow-registry.ts"
 import type { Engine, StartFeatureInput, StartFeatureResult } from "./engine.ts"
 import type { QueueEntryRecord, Store } from "./store.ts"
 import { reconcileStartingEntries } from "./change-queue-reconcile.ts"
+import { lockBusy } from "./correction-lock.ts"
 import { diagnoseUnstartable, knownChanges, type ChangeQueueSourcePort } from "./change-queue-sources.ts"
 
 /** The one engine method the scheduler uses. `Engine` satisfies this structurally. */
@@ -248,7 +249,10 @@ export class ChangeQueueScheduler {
     const protection = store.startProtection(projectDir)
     if (protection !== "ordinary") {
       const result = protection === "unknown" ? "project_identity_unknown" :
-        await engine.admitQueued?.(projectDir, record.id, record.change, token).catch(() => "authority_unavailable" as const) ?? "authority_unavailable"
+        await engine.admitQueued?.(projectDir, record.id, record.change, token)
+          .catch(error => lockBusy(error) ? "busy" as const : "authority_unavailable" as const) ?? "authority_unavailable"
+      // Another process holds the project lock. This proves nothing about the start, so the claim waits for revocation.
+      if (result === "busy") return { kind: "skipped" }
       if (typeof result === "string") return { kind: "failed", failure: this.fail(projectDir, record, token, result) }
       return { kind: "started", record: { entryId: record.id, change: record.change, featureId: result.id } }
     }

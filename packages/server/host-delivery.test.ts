@@ -37,11 +37,12 @@ async function git(cwd: string, ...args: string[]) {
 }
 
 test("the factory rejects incomplete configuration and a root daemon", () => {
-  const config = { keys: "/k", policy: "/p", locks: "/l", excluded: ["/w"], providerClient: { path: "/a", digest: "a".repeat(64) },
+  const config = { keys: "/k", policy: "/p", locks: "/l", excluded: ["/w"], lockWaitMs: 5000, requestKey: { id: "daemon", path: "/r" }, providerClient: { path: "/a", digest: "a".repeat(64) },
     hostClient: { path: "/b", digest: "b".repeat(64) }, signers: { authority: "1", executor: "2", inspector: "3", publisher: "4" } }
   expect(validDeliveryHostConfig(config)).toBe(true)
   for (const bad of [{ ...config, keys: "k" }, { ...config, signers: { ...config.signers, publisher: "1" } },
-    { ...config, hostClient: config.providerClient }, { ...config, excluded: ["w"] }]) expect(validDeliveryHostConfig(bad)).toBe(false)
+    { ...config, hostClient: config.providerClient }, { ...config, excluded: ["w"] }, { ...config, lockWaitMs: 0 },
+    { ...config, requestKey: { id: "daemon", path: "r" } }]) expect(validDeliveryHostConfig(bad)).toBe(false)
   if (process.geteuid?.() === 0) expect(() => deliveryHost(config, realProcessRunner)).toThrow("root daemon")
 })
 
@@ -180,6 +181,7 @@ jobs:
     evidence: pair("evidence", "evidence", "qa", project), authority: pair("authority", "authority", "approvals", project),
     admit: pair("admit", "admit", "approvals", project), executor: pair("executor", "executor", "executor", project),
     inspector: pair("inspector", "inspector", "reader", project), publisher: pair("publisher", "publisher", "publisher", project),
+    daemon: pair("daemon", "request", "daemon", project),
   }
   writeFileSync(join(dir, "trust.json"), JSON.stringify({ version: 1, keys: Object.values(keys).map(k => k.entry) }))
   const trust = new FixtureTrust(dir)
@@ -190,7 +192,7 @@ jobs:
     return { path, digest: createHash("sha256").update(bytes).digest("hex"), timeoutMs: 3000 }
   }
   const scenarios = [{ path: "specs/view/spec.md", requirement: "Away summary", scenario: "Running action" }]
-  const state = { stop: false, issued: 0, verdict: "pass", evidenceRuns: [] as string[], pushes: [] as string[],
+  const state = { refused: 0, stop: false, issued: 0, verdict: "pass", evidenceRuns: [] as string[], pushes: [] as string[],
     remote: { head: null as string | null, observedAt: Date.now(), pr: null as number | null } }
   const decision = program("decision.js", `const request = JSON.parse(await Bun.stdin.text())
 console.log(JSON.stringify({ version: 1, request, accepted: true, human: true, owner: "owner", votes: ["system", "ddd", "frontend"], value: null }))`)
@@ -262,12 +264,16 @@ console.log(JSON.stringify({ version: 1, results: scenarios.map(scenario => {
     executor: async () => null,
   }
   const roleKeys = { authority: keys.authority, executor: keys.executor, inspector: keys.inspector, publisher: keys.publisher }
+  const seen = new Map<string, number>()
   const socketDir = join(dir, "run")
   mkdirSync(socketDir, { mode: 0o755 })
   const servers = Object.keys(roleKeys).map(role => serveRole(join(socketDir, `${role}.sock`), async ({ args, stdin }) => {
     const [name, nonce] = args
     if (name !== role) return { code: 2, stdout: "" }
-    return { code: 0, stdout: await serveHostRole(role as keyof typeof roleKeys, roleKeys[role as keyof typeof roleKeys].signer, nonce!, stdin, roles[role]!) }
+    try {
+      return { code: 0, stdout: await serveHostRole(role as keyof typeof roleKeys,
+        { trust, signer: roleKeys[role as keyof typeof roleKeys].signer, seen }, nonce!, stdin, roles[role]!) }
+    } catch { state.refused++; return { code: 2, stdout: "" } }
   }))
   const uid = process.geteuid!()
   const client = program("host-client.ts", roleClientProgram(process.execPath, join(import.meta.dir, "src/role-socket.ts"),
@@ -288,7 +294,7 @@ console.log(JSON.stringify({ version: 1, results: scenarios.map(scenario => {
       return { code: 0, stdout: "", stderr: "", output: "" }
     } },
     deliveryHost: (registry, store) => composeDelivery(registry, store, { trust, providers, lock: correctionLock(dir, 5000), policy: policyPath,
-      now: Date.now, channel: new HostChannel(trust, realProcessRunner, client, signers) }),
+      now: Date.now, channel: new HostChannel(trust, realProcessRunner, client, signers, () => keys.daemon.signer) }),
   })
   const sign = (workflowDigest: string) => {
     const policy = { version: 1, project, workflowDigest, restart: ["work"],
@@ -297,7 +303,7 @@ console.log(JSON.stringify({ version: 1, results: scenarios.map(scenario => {
     writeFileSync(policyPath, JSON.stringify({ policy, proof: keys.policy.proof(policy) }))
   }
   const stop = () => servers.forEach(server => server.stop(true))
-  return { dir, project, worktree, base, destination, state, commands, daemon, sign, stop }
+  return { dir, project, worktree, base, destination, state, commands, daemon, sign, stop, keys, trust, client, signers, socketDir }
 }
 
 async function settle(daemon: Daemon) {
@@ -386,7 +392,7 @@ const cgroupRoot = (() => {
   mkdirSync(group)
   try {
     // The shell joins the group before it starts the workers, so every descendant is inside it.
-    const child = Bun.spawn(["/bin/sh", "-c", `echo $$ > ${join(group, "cgroup.procs")}; setsid sleep 300 & wait`],
+    Bun.spawn(["/bin/sh", "-c", `echo $$ > ${join(group, "cgroup.procs")}; setsid sleep 300 & wait`],
       { stdio: ["ignore", "ignore", "ignore"] })
     await Bun.sleep(200)
     expect(cgroupEmpty(group)).toBe(false)
@@ -399,4 +405,50 @@ const cgroupRoot = (() => {
     expect(await confirmTermination(record, target)).toEqual({ ...target, attemptStopped: true, groupStopped: true,
       credentialsRevoked: true, leaseClosed: true, effects: "none" })
   } finally { rmdirSync(group) }
+})
+
+test("role services refuse unsigned, foreign, stale and replayed requests", async () => {
+  const host = await hostFixture()
+  try {
+    const call = (signer: { keyId: string; key: any }, now = Date.now) =>
+      new HostChannel(host.trust, realProcessRunner, host.client, host.signers, () => signer, 30000, now).call("authority", host.project, { kind: "current", record: {} })
+    expect(await call(host.keys.daemon.signer)).toBe(true)
+    await expect(call(host.keys.admit.signer)).rejects.toThrow()
+    await expect(call(host.keys.daemon.signer, () => Date.now() - 120000)).rejects.toThrow()
+    const raw = { args: ["authority", "00000000-0000-0000-0000-000000000000"], stdin: "{}" }
+    expect((await callRole(join(host.socketDir, "authority.sock"), process.geteuid!(), raw, 2000)).code).toBe(2)
+    expect(host.state.refused).toBe(3)
+  } finally { host.stop() }
+})
+
+test("an unreachable authority reports authority_unavailable, not a refusal or a withdrawal", async () => {
+  const host = await hostFixture()
+  const daemon = host.daemon()
+  await daemon.start()
+  try {
+    host.sign(daemon.registry.resolve(host.project)!.workflowDigest!)
+    expect(daemon.store.enrollProject(host.project)).toBe(true)
+    const queue = daemon.store.addEntry(host.project, "sample").id
+    host.stop()
+    await daemon.changeQueue.tick()
+    expect(daemon.store.getQueueEntry(queue)?.status).toBe("invalid")
+    expect(JSON.stringify(daemon.store.getQueueEntry(queue)?.state)).toContain("authority_unavailable")
+  } finally { await daemon.stop() }
+})
+
+test("after admission an unreachable authority escalates with authority_unavailable", async () => {
+  const host = await hostFixture()
+  const daemon = host.daemon()
+  await daemon.start()
+  try {
+    host.sign(daemon.registry.resolve(host.project)!.workflowDigest!)
+    expect(daemon.store.enrollProject(host.project)).toBe(true)
+    daemon.store.addEntry(host.project, "sample")
+    await daemon.changeQueue.tick()
+    expect(daemon.store.admission("delivery-1")?.dispatch).toBe("pending")
+    host.stop()
+    await settle(daemon)
+    expect(daemon.store.getEscalation("delivery-1")).toBe("authority_unavailable")
+    expect(host.commands).toEqual([])
+  } finally { await daemon.stop() }
 })

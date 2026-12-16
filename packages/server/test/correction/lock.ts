@@ -1,4 +1,4 @@
-import { correctionLock } from "../../src/correction-lock.ts"
+import { correctionLock, lockBusy } from "../../src/correction-lock.ts"
 
 try {
   await correctionLock(process.cwd())("f", async () => {
@@ -6,6 +6,6 @@ try {
     console.log("entered")
   })
 } catch (error) {
-  if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_BUSY") throw error
+  if (!lockBusy(error)) throw error
   console.log("busy")
 }

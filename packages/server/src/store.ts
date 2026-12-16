@@ -4072,7 +4072,7 @@ export class Store implements RunnerSafetyStore {
       if (result.changes === 0) return false
       this.logQueueTransition(id, "waiting", "starting", state.reason, now)
       return true
-    }).immediate()
+    }).immediate() && (this.queueChanged(), true)
   }
 
   /** `starting → running`, only while the claim token matches. */
@@ -4122,7 +4122,7 @@ export class Store implements RunnerSafetyStore {
       if (result.changes === 0) return false
       this.logQueueTransition(id, "starting", "waiting", "claim released", now)
       return true
-    }).immediate()
+    }).immediate() && (this.queueChanged(), true)
   }
 
   /**

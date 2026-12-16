@@ -5,6 +5,12 @@ import { contentDigest, privateDirectory } from "./correction-trust.ts"
 import type { CorrectionEnvironment } from "./correction.ts"
 
 // Use a separate lock file. Never hold the workflow database open for writes across an await.
+export class LockBusy extends Error {
+  constructor() { super("Lock held by another process") }
+}
+
+export const lockBusy = (error: unknown) => error instanceof LockBusy
+
 // waitMs lets a host share one project lock with STOP from another process of the same account.
 export function correctionLock(directory: string, waitMs = 0): CorrectionEnvironment["exclusive"] {
   const pending = new Map<string, Promise<void>>()
@@ -32,7 +38,8 @@ async function withLock<T>(directory: string, feature: string, work: () => Promi
       const deadline = Date.now() + (Number.isSafeInteger(waitMs) && waitMs > 0 && waitMs <= 60000 ? waitMs : 0)
       for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
         try { lock.run("BEGIN IMMEDIATE"); break } catch (error) {
-          if ((error as { code?: string }).code !== "SQLITE_BUSY" || Date.now() + delay > deadline) throw error
+          if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error
+          if (Date.now() + delay > deadline) throw new LockBusy()
           await new Promise(resolve => setTimeout(resolve, delay))
         }
       }
