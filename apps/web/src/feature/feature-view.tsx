@@ -200,6 +200,8 @@ export function FeatureView(): React.ReactNode {
       </div>
       <div className={`${styles.activity} ${styles[`activity_${activity.state}`] ?? ""}`}>
         <strong>{activity.activeCount > 0 ? "Agents working" : activity.state.replace("_", " ")}</strong>
+        {feature.protectedStart ? <span>Protected delivery. Start: {feature.dispatch}.</span> : null}
+        {feature.startRefusal ? <span>{feature.startRefusal}</span> : null}
         <span>{activity.message}</span>
         {activity.target !== null ? (
           <code>

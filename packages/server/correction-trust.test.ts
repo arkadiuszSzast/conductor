@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { computeActionDigest, type ActionManifest } from "@conductor/core"
+import { computeActionDigest, interpret, type ActionManifest } from "@conductor/core"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { CorrectionProviders, ProviderClient, ProviderService } from "./src/correction-provider.ts"
@@ -7,7 +7,7 @@ import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.t
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
-import { admitQueued, type AdmissionAuthority, type Admission } from "./src/admission.ts"
+import { admitQueued, recoverClaim, type AdmissionAuthority, type Admission } from "./src/admission.ts"
 import { correctionLock } from "./src/correction-lock.ts"
 import { gitInspection } from "./src/correction-inspection.ts"
 import { publishFromMirror } from "./src/correction-publisher.ts"
@@ -161,19 +161,24 @@ test("signed admission commits the exact queue link once and rolls back an inter
   const scoped = { ...policy, project }
   save(scoped, admin.proof(scoped))
   const flow = { ...snapshot, projectDir: project }
-  const db = new Database(":memory:")
+  const path = join(dir, "admission.db")
+  let db = new Database(path)
+  const peer = new Database(path)
   try {
     runMigrations(db)
-    const store = new Store(db)
+    let store = new Store(db)
+    const rival = new Store(peer)
     expect(store.enrollProject(project)).toBe(true)
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1,
       workflow: () => ({ state: "valid", snapshot: flow }), exclusive: (_, work) => work(), inspect: async () => null,
       publisher: { publish: async () => { throw new Error("unexpected publication") } } }
     let mode = "withdrawn"
     const authority: AdmissionAuthority = {
+      revokeClaim: async () => mode === "revoked",
+      dispatchLost: async () => mode === "lost",
       exclusive: (_, work) => work(), current: async () => mode !== "withdrawn",
       async issue(target) {
-        const record: Admission = { target, authorization: "once", expiresAt: mode === "expired" ? 1 : 100,
+        const record: Admission = { target, authorization: mode === "new" ? target.queue : "once", expiresAt: mode === "expired" ? 1 : 100,
           base: "a".repeat(40), tree: "b".repeat(40), title: "Approved", prompt: "Approved prompt", reserved: [],
           scope: { reference: "scope", revision: 1 }, delivery: { owner: "owner", value: null, request: {
             version: 1, project, queue: target.queue, feature: target.change, reference: "delivery", revision: 2,
@@ -184,7 +189,12 @@ test("signed admission commits the exact queue link once and rolls back an inter
       },
     }
     const entry = store.addEntry(project, "first")
+    expect(store.claimEntry(entry.id, "old")).toBe(true)
+    expect(await recoverClaim(store, authority, project, entry.id, "old")).toBe(false)
+    mode = "revoked"
+    expect(await recoverClaim(store, authority, project, entry.id, "old")).toBe(true)
     expect(store.claimEntry(entry.id, "one")).toBe(true)
+    expect(await admitQueued(store, env, authority, project, entry.id, "first", "old")).toBeNull()
     const start = () => admitQueued(store, env, authority, project, entry.id, "first", "one")
     for (mode of ["withdrawn", "expired", "wrong key", "tampered"]) expect(await start()).toBeNull()
     mode = "approved"
@@ -196,7 +206,7 @@ test("signed admission commits the exact queue link once and rolls back an inter
     expect(store.listFeatures({})).toHaveLength(0)
     expect(store.admission("first")).toBeNull()
     db.run("DROP TRIGGER interrupt_link")
-    const results = await Promise.all([start(), start()])
+    const results = await Promise.all([start(), admitQueued(rival, env, authority, project, entry.id, "first", "one")])
     expect(results.filter(Boolean)).toHaveLength(1)
     expect(store.getQueueEntry(entry.id)?.featureId).toBe("first")
     expect(store.admission("first")?.dispatch).toBe("pending")
@@ -206,8 +216,117 @@ test("signed admission commits the exact queue link once and rolls back an inter
     expect(store.claimEntry(next.id, "two")).toBe(true)
     expect(await admitQueued(store, env, authority, project, next.id, "second", "two")).toBeNull()
     expect(store.listFeatures({})).toHaveLength(1)
-  } finally { db.close() }
+    const transition = interpret(flow.workflow, store.getFeature("first")!, { kind: "feature.start" })
+    expect(store.claimDispatch("first", "worker", "old", transition)).toBe(false)
+    expect(store.claimDispatch("first", "worker", "one", transition)).toBe(true)
+    expect(store.claimDispatch("first", "other", "one", transition)).toBe(false)
+    env.admissionAuthority = authority
+    const restart = (store: Store) => new Engine({ store, corrections: env, workflows: () => flow,
+      clock: { now: Date.now }, log: { log: () => {} }, process: realProcessRunner,
+      actions: { execute: async () => { throw new Error("Unexpected action") } },
+      sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
+        status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    const engine = restart(store)
+    await engine.reconcile()
+    expect(store.admission("first")?.dispatch).toBe("claimed")
+    mode = "lost"
+    await engine.reconcile()
+    await engine.reconcile()
+    expect(store.admission("first")?.dispatch).toBe("uncertain")
+    expect(store.getEscalation("first")).toBe("dispatch_uncertain")
+    expect(store.settleDispatch("first", "worker", false)).toBe(false)
+    expect(store.listRuns("first")).toHaveLength(0)
+    mode = "new"
+    const sent: string[] = []
+    const head = "d".repeat(40)
+    env.publisher = { publish: async request => {
+      sent.push(request.verifiedHead)
+      return { ok: true, outputs: { sha: request.verifiedHead } }
+    } }
+    env.inspect = async state => {
+      const { delivery, reserved } = store.admission(state.id)!.signed.record
+      return { contract: delivery.request.contract, queue: delivery.request.queue, scenarios: delivery.request.scenarios,
+        reserved, head, clean: true, remote: "absent", unpublished: true, isolated: true, stopped: true,
+        publication: { reviewedHead: head, remoteHead: null, archiveMatches: true, base: "main", pr: null } }
+    }
+    expect(await admitQueued(store, env, authority, project, next.id, "second", "two")).not.toBeNull()
+    db.run(`UPDATE feature SET state=json_set(state,'$.worktree',?,'$.branch','local') WHERE id='second'`, [project])
+    env.now = () => 101
+    db.close()
+    db = new Database(path)
+    store = new Store(db)
+    expect(store.getQueueEntry(next.id)?.featureId).toBe("second")
+    expect(store.admission("second")?.dispatch).toBe("pending")
+    const engines = [restart(store), restart(rival)]
+    await Promise.all(engines.map(worker => worker.reconcile()))
+    await Promise.all(engines.map(worker => worker.settleActions()))
+    expect(rival.listRuns("second")).toHaveLength(1)
+    expect(store.getEscalation("second")).toBeNull()
+    expect(store.admission("second")?.dispatch).toBe("handled")
+    expect(store.clarification("second")).toBeNull()
+    expect(sent).toEqual([head])
+    expect(store.getFeature("second")?.status).toBe("done")
+  } finally { peer.close(); db.close() }
 })
+
+for (const interruption of ["withdrawn", "unavailable", "lost response"] as const) {
+  test(`admitted session: ${interruption} prevents replay`, async () => {
+    const { dir: project, trust, install, snapshot, policy, file, providers, save, step } = fixture()
+    const admin = key("policy", "policy", project)
+    const issuer = key("admit", "admit", project)
+    install(admin.entry, issuer.entry)
+    const scoped = { ...policy, project }
+    save(scoped, admin.proof(scoped))
+    const flow = { ...snapshot, projectDir: project, workflow: workflow({ work: job([
+      agentStep("edit", "builder", "Update the view."), step,
+    ]) }, { builder: { agent: "build" } }) }
+    const db = new Database(":memory:")
+    try {
+      runMigrations(db)
+      const store = new Store(db)
+      expect(store.enrollProject(project)).toBe(true)
+      const { id: queue } = store.addEntry(project, "test")
+      expect(store.claimEntry(queue, "one")).toBe(true)
+      const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+      const contract = "c".repeat(64)
+      let sessions = 0
+      const prompts: string[] = []
+      const authority: AdmissionAuthority = {
+        revokeClaim: async () => false, dispatchLost: async () => false, exclusive: (_, work) => work(),
+        current: async () => {
+          if (sessions && interruption === "unavailable") throw new Error("offline")
+          return !sessions || interruption !== "withdrawn"
+        },
+        async issue(target) {
+          const record: Admission = { target, authorization: "once", expiresAt: 100, base: "a".repeat(40), tree: "b".repeat(40),
+            title: "Approved", prompt: "Keep the separate row.", reserved: [], scope: { reference: "scope", revision: 1 },
+            delivery: { owner: "owner", value: null, request: { version: 1, project, queue, feature: "f", reference: "delivery",
+              revision: 2, contract, scenarios } } }
+          return { record, proof: issuer.proof(record) }
+        },
+      }
+      const env: CorrectionEnvironment = { trust, providers, policyPath: file, admissionAuthority: authority, now: () => 1,
+        workflow: () => ({ state: "valid", snapshot: flow }), exclusive: (_, work) => work(),
+        inspect: async () => ({ contract, queue, scenarios, reserved: [], head: "d".repeat(40), clean: true,
+          remote: "absent", unpublished: true, isolated: true, stopped: true }),
+        publisher: { publish: async () => { throw new Error("unexpected publication") } } }
+      expect(await admitQueued(store, env, authority, project, queue, "test", "one")).not.toBeNull()
+      const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+        log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected action") } },
+        sessions: { createSession: async () => { sessions++; return { id: "new" } },
+          prompt: async input => { prompts.push(input.text); throw new Error("lost response") },
+          status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
+      await engine.reconcile()
+      await engine.reconcile()
+      expect(sessions).toBe(1)
+      expect(prompts).toHaveLength(interruption === "lost response" ? 1 : 0)
+      if (prompts.length) expect(prompts[0]).toContain("Keep the separate row.")
+      expect(store.getActiveRun("f")).toBeNull()
+      expect(store.getEscalation("f")).toBe(interruption === "withdrawn" ? "approval_withdrawn" :
+        interruption === "unavailable" ? "authority_unavailable" : "dispatch_uncertain")
+    } finally { db.close() }
+  })
+}
 
 for (const transport of ["native", "acp"] as const) for (const interruption of ["pause", "revocation", "answer"]) {
 test(`${transport} checks the decision and excludes old advice during ${interruption}`, async () => {

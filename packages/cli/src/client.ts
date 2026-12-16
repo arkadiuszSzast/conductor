@@ -51,6 +51,9 @@ export interface ActivityView {
 }
 
 export interface FeatureView extends Omit<FeatureState, "jobs"> {
+  readonly protectedStart?: boolean
+  readonly dispatch?: string
+  readonly startRefusal?: string
   readonly currentStep: string | null
   readonly escalation: string | null
   /** Persistent per-target trouble while retries continue — null/absent when none. */
@@ -198,7 +201,7 @@ export class ApiClient {
     this.base = connection.url.replace(/\/+$/, "")
   }
 
-  listFeatures(filter?: { project?: string; active?: boolean }): Promise<{ features: FeatureView[] }> {
+  listFeatures(filter?: { project?: string; active?: boolean }): Promise<{ features: FeatureView[]; protectedStart?: boolean; refusals?: { change: string; reason: string }[] }> {
     const params = new URLSearchParams()
     if (filter?.project !== undefined) params.set("project", filter.project)
     if (filter?.active) params.set("active", "true")

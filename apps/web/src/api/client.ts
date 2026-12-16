@@ -353,7 +353,7 @@ async function toApiError(response: Response): Promise<ApiError> {
 /** The frames a fetch-based SSE reader surfaces. */
 export type SseFrame =
   | { readonly type: "hello"; readonly requestId: string }
-  | { readonly type: "change"; readonly change: ChangeEvent | PluginsChangeEvent }
+  | { readonly type: "change"; readonly change: ChangeEvent | PluginsChangeEvent | { kind: "queue" } }
 
 /** Human-readable failure kinds from the stream transport. */
 export type SseDropReason = "aborted" | "http-error" | "network-error" | "closed"
@@ -412,11 +412,11 @@ export async function readSseStream(input: SseReaderInput): Promise<void> {
       const data = dataLines.join("\n")
       if (eventName === "change") {
         try {
-          const change = JSON.parse(data) as ChangeEvent | PluginsChangeEvent
+          const change = JSON.parse(data) as ChangeEvent | PluginsChangeEvent | { kind: "queue" }
           const kind = (change as { kind?: unknown }).kind
           const isFeatureScoped = kind !== undefined && kind !== "plugins" && typeof (change as { featureId?: unknown }).featureId === "string"
           const isPluginsScoped = kind === "plugins"
-          if (isFeatureScoped || isPluginsScoped) {
+          if (isFeatureScoped || isPluginsScoped || kind === "queue") {
             onFrame({ type: "change", change })
           }
         } catch {

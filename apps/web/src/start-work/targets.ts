@@ -288,7 +288,8 @@ export function resolveTarget(target: StartTarget | null, workflow: WorkflowReso
     staleWarning: cached.workflow.stale
       ? `last valid workflow snapshot in use${cached.workflow.diagnostics.length > 0 ? ` — ${cached.workflow.diagnostics.join("; ")}` : ""}`
       : null,
-    unavailableReason: cached.workflow.protectedStart ? "Use the project queue to start an approved change." : null,
+    unavailableReason: cached.workflow.protectedStart ? ["Use the project queue to start an approved change.",
+      ...(cached.workflow.refusals ?? []).map(item => `${item.change}: ${item.reason}`)].join(" ") : null,
     inputs: cached.workflow.protectedStart ? {} : cached.workflow.inputs,
     refreshError,
     canRetryWorkflow: refreshFailed,

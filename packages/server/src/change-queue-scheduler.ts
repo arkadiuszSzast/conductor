@@ -25,6 +25,7 @@ import { diagnoseUnstartable, knownChanges, type ChangeQueueSourcePort } from ".
 /** The one engine method the scheduler uses. `Engine` satisfies this structurally. */
 export interface QueueEngine {
   admitQueued?: Engine["admitQueued"]
+  revokeStartClaim?: Engine["revokeStartClaim"]
   startFeature(projectDir: string, input: StartFeatureInput): Promise<StartFeatureResult>
 }
 
@@ -136,6 +137,10 @@ export class ChangeQueueScheduler {
   private async run(): Promise<ChangeQueueTickResult> {
     const { store, log } = this.deps
     this.recover()
+    for (const entry of store.listStartingEntries()) {
+      if (!entry.claimToken || store.startProtection(entry.projectDir) !== "protected") continue
+      await this.deps.engine.revokeStartClaim?.(entry.projectDir, entry.id, entry.claimToken).catch(() => false)
+    }
     const projects: QueueProjectResult[] = []
     for (const projectDir of store.listQueuedProjects()) {
       try {

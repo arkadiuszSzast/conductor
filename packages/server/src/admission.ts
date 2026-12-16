@@ -32,10 +32,21 @@ export interface Admission {
 export interface SignedAdmission { record: Admission; proof: Signature }
 
 export interface AdmissionAuthority {
+  dispatchLost(project: string, generation: string, owner: string): Promise<boolean>
+  revokeClaim(project: string, queue: string, generation: string): Promise<boolean>
   exclusive<T>(project: string, work: () => Promise<T>): Promise<T>
   issue(target: AdmissionTarget): Promise<SignedAdmission | null>
   // Under the same lock as STOP and withdrawal. Read both approvals independently.
   current(record: Admission): Promise<boolean>
+}
+
+export async function recoverClaim(store: Store, authority: AdmissionAuthority, project: string, queue: string, generation: string) {
+  return authority.exclusive(project, async () => {
+    const entry = store.getQueueEntry(queue)
+    if (entry?.projectDir !== project || entry.status !== "starting" || entry.claimToken !== generation ||
+        store.startProtection(project) !== "protected" || await authority.revokeClaim(project, queue, generation) !== true) return false
+    return store.releaseClaim(queue, generation)
+  })
 }
 
 export async function admitQueued(store: Store, env: CorrectionEnvironment, authority: AdmissionAuthority,
@@ -53,12 +64,44 @@ export async function admitQueued(store: Store, env: CorrectionEnvironment, auth
     const signed: SignedAdmission = JSON.parse(canonical(issued))
     if (!validAdmission(env.trust, expected, signed, env.now()) ||
         await authority.current(JSON.parse(canonical(signed.record))) !== true) return null
-    return store.admit(signed, snapshot.workflow.name, () => {
+    return store.admit(signed, snapshot.workflow.name, loaded.policy.boundaries, () => {
       const live = env.workflow(project)
       return live.state === "valid" && live.snapshot === snapshot && !!env.providers.load(env.policyPath, snapshot, loaded.digest) &&
         validAdmission(env.trust, expected, signed, env.now())
     })
   })
+}
+
+export async function admissionFailure(store: Store, env: CorrectionEnvironment, authority: AdmissionAuthority,
+  id: string, snapshot: WorkflowSnapshot) {
+  const start = store.admission(id)
+  const state = store.getFeature(id)
+  if (!start || !state?.admitted || !!state.clarified !== !!store.clarification(id)) return "contract_changed"
+  const { target, delivery, title, prompt } = start.signed.record
+  const entry = store.getQueueEntry(start.queue)
+  if (!entry || entry.featureId !== id || entry.status !== "running" || entry.projectDir !== state.projectDir ||
+      state.projectDir !== snapshot.projectDir || delivery.request.feature !== id || state.title !== title ||
+      state.description !== prompt || canonical(state.input) !== canonical(target.inputs) ||
+      store.startProtection(state.projectDir) !== "protected") return "contract_changed"
+  if (await authority.current(JSON.parse(canonical(start.signed.record))) !== true) return "approval_withdrawn"
+  const live = env.workflow(state.projectDir)
+  const loaded = env.providers.load(env.policyPath, snapshot, target.policyDigest)
+  if (!loaded || !env.publisher) return "authority_unavailable"
+  const clarification = store.clarification(id)
+  if (clarification) {
+    const { decision } = clarification
+    if (clarification.policyDigest !== target.policyDigest || clarification.workflowDigest !== target.workflowDigest ||
+        clarification.scenarioDigest !== store.deliveryGuard(id)?.scenarioDigest || decision.request.contract !== delivery.request.contract ||
+        decision.request.feature !== id || decision.request.queue !== entry.id || decision.request.project !== state.projectDir) return "contract_changed"
+    if (canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) !== canonical(decision)) return "approval_withdrawn"
+  }
+  const expected = admissionTarget(snapshot, entry.id, entry.change, start.generation, loaded.digest)
+  const latest = env.workflow(state.projectDir)
+  if (live.state !== "valid" || live.snapshot !== snapshot || latest.state !== "valid" || latest.snapshot !== snapshot ||
+      !env.providers.load(env.policyPath, snapshot, target.policyDigest) || !expected || !validAdmission(env.trust, expected, start.signed) ||
+      canonical(start.publication) !== canonical(loaded.policy.boundaries) ||
+      store.correctionIdentity(id)?.recordedDigest !== snapshot.workflowDigest) return "contract_changed"
+  return null
 }
 
 export function admissionTarget(snapshot: WorkflowSnapshot, queue: string, change: string, generation: string,

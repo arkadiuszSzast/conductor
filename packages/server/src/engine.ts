@@ -31,8 +31,8 @@
 
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { createHash } from "node:crypto"
-import { admitQueued, type AdmissionAuthority } from "./admission.ts"
+import { createHash, randomUUID } from "node:crypto"
+import { admissionFailure, admitQueued, recoverClaim } from "./admission.ts"
 import { prepareReview, renderFixPack, validateReview, type AcceptedReview, type ReviewReport } from "./review.ts"
 import { REPORT_REJECTED_PREFIX } from "./run-reporting.ts"
 import { isAbsolute, join } from "node:path"
@@ -108,7 +108,6 @@ const ANSWER_DELIVERY_LEASE_MS = 60_000
 
 export interface EngineDeps {
   readonly corrections?: import("./correction.ts").CorrectionEnvironment
-  readonly admissionAuthority?: AdmissionAuthority
   readonly store: Store
   readonly workflows: WorkflowResolver
   /** The NATIVE SessionClient — used whenever a run's transport (new or
@@ -292,8 +291,15 @@ export class Engine {
 
   // ------------------------------------------------------------- starting
 
+  async revokeStartClaim(project: string, queue: string, generation: string) {
+    const { store } = this.deps
+    const admissionAuthority = this.deps.corrections?.admissionAuthority
+    return admissionAuthority ? recoverClaim(store, admissionAuthority, project, queue, generation) : false
+  }
+
   async admitQueued(project: string, queue: string, change: string, generation: string) {
-    const { store, admissionAuthority, corrections } = this.deps
+    const { store, corrections } = this.deps
+    const admissionAuthority = corrections?.admissionAuthority
     if (!admissionAuthority || !corrections) return "authority_unavailable" as const
     return await admitQueued(store, corrections, admissionAuthority, project, queue, change, generation) ?? "admission_refused" as const
   }
@@ -378,7 +384,8 @@ export class Engine {
       log.log(`dispatch: unknown feature ${featureId}`)
       return
     }
-    if (event.kind === "human.resumed" && store.clarification(featureId) &&
+    if (event.kind === "feature.start" && state.admitted) return
+    if (event.kind === "human.resumed" && store.deliveryGuard(featureId) &&
         (state.status !== "paused" || Object.values(state.jobs).some(job => job.status === "failed") ||
          !Object.values(state.jobs).some(job => job.status === "running" && job.currentStep !== null))) return
     const transition = interpret(snapshot.workflow, state, event)
@@ -476,7 +483,7 @@ export class Engine {
     const context = buildEvalContext(snapshot.workflow, state, jobId, feedback)
     const rendered = renderTemplate(step.prompt, context)
     for (const error of rendered.errors) log.log(`feature=${state.slug} gate=${jobId}/${stepId}: ${error}`)
-    const receipt = store.clarification(featureId)
+    const receipt = store.deliveryGuard(featureId)
     const prompt = receipt ? `${rendered.text}\n\nOwner decision:\n${JSON.stringify(receipt.decision)}` : rendered.text
     store.mergeStepOutputs(featureId, jobId, stepId, { prompt })
   }
@@ -508,11 +515,15 @@ export class Engine {
 
   private async checkCorrection(featureId: string, snapshot: WorkflowSnapshot, job: string, step: StepDef, activeId?: string): Promise<boolean> {
     const { store, corrections } = this.deps
-    const receipt = store.clarification(featureId)
+    const receipt = store.deliveryGuard(featureId)
     const current = store.correctionIdentity(featureId)
     if (!receipt || !current || !["running", "waiting_human"].includes(current.state.status)) return false
-    const stop = () => {
+    const stop = (reason = "contract_changed") => {
       if (store.correctionIdentity(featureId)?.revision === current.revision) {
+        if (current.state.admitted) {
+          store.markEscalated(featureId, reason)
+          return false
+        }
         store.applyTransition(featureId, { kind: "human.paused" }, interpret(snapshot.workflow, current.state, { kind: "human.paused" }))
       }
       return false
@@ -523,17 +534,24 @@ export class Engine {
     try {
       const { decision, policyDigest } = receipt
       const loaded = corrections.providers.load(corrections.policyPath, snapshot, policyDigest)
-      if (!loaded) return stop()
+      if (!loaded) return stop("authority_unavailable")
       const proof = await corrections.inspect(current.state)
+      if (!proof) return stop("evidence_missing")
       if (proof?.isolated !== true || proof.queue !== decision.request.queue || proof.contract !== decision.request.contract ||
           scenarioDigest(proof) !== receipt.scenarioDigest) return stop()
-      const verified = await corrections.providers.resolve(loaded.policy, decision.request, decision.value !== null)
+      if (current.state.admitted) {
+        const authority = corrections.admissionAuthority
+        if (!authority) return stop("authority_unavailable")
+        const failure = await authority.exclusive(current.project, () => admissionFailure(store, corrections, authority, featureId, snapshot))
+        if (failure) return stop(failure)
+      }
+      const verified = current.state.admitted ? decision : await corrections.providers.resolve(loaded.policy, decision.request, decision.value !== null)
       const latest = corrections.workflow(current.project)
       if (!verified || verified.owner !== decision.owner || verified.value !== decision.value || latest.state !== "valid" ||
           latest.snapshot !== snapshot || !corrections.providers.load(corrections.policyPath, snapshot, policyDigest)) return stop()
       return store.correctionIdentity(featureId)?.revision === current.revision &&
         current.state.jobs[job]?.currentStep === step.id && store.getActiveRunForStep(featureId, job, step.id)?.id === activeId
-    } catch { return stop() }
+    } catch { return stop("authority_unavailable") }
   }
 
   private async executeAgent(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: AgentStep): Promise<void> {
@@ -541,7 +559,7 @@ export class Engine {
     if (this.preparingTargets.has(key)) return
     this.preparingTargets.add(key)
     try {
-      const revision = this.deps.store.clarification(featureId) ? this.deps.store.correctionIdentity(featureId)!.revision : undefined
+      const revision = this.deps.store.deliveryGuard(featureId) ? this.deps.store.correctionIdentity(featureId)!.revision : undefined
       if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
       await this.executeAgentGuarded(featureId, snapshot, jobId, step, revision)
     } finally {
@@ -627,8 +645,10 @@ export class Engine {
       const prior = store.listFindings(featureId).filter(finding => !finding.historical && finding.sourceJobId === jobId && finding.stepId === step.id)
       fixEvidence += `\n\nStructured review required. Submit review JSON with head and findings using conductor report --review @file (or HTTP). Reuse every previous ID, explicitly fixing/dismissing or carrying it forward; reopening requires a reason. Explicit active blockers require changes_requested, otherwise approved.\nPrevious gate findings:\n${JSON.stringify(prior)}`
     }
-    const clarification = store.clarification(featureId)
+    const clarification = store.deliveryGuard(featureId)
     if (clarification) {
+      const start = store.admission(featureId)
+      if (start) fixEvidence += `\n\nApproved instructions:\n${start.signed.record.prompt}`
       if (feedback?.message.startsWith("Fix these failed scenarios without changing the approved contract:")) fixEvidence += `\n\n${feedback.message}`
       fixEvidence += ownerGuidance(clarification.decision)
     }
@@ -656,7 +676,7 @@ export class Engine {
         ...(selection.model !== undefined ? { model: selection.model } : {}),
         ...(selection.variant !== undefined ? { variant: selection.variant } : {}) })
       // A pause and correction can return to this same step with a different prompt.
-      if (clarification || store.clarification(featureId)) {
+      if (clarification || store.deliveryGuard(featureId)) {
         if (!clarification || preparedRevision !== store.correctionIdentity(featureId)?.revision ||
             !await this.checkCorrection(featureId, snapshot, jobId, step) ||
             preparedRevision !== store.correctionIdentity(featureId)?.revision) {
@@ -764,13 +784,19 @@ export class Engine {
           ? `[conductor] This step was recovered by an operator. Operator notes:\n${recoverNotes}\n\n`
           : "")
 
-      await sessions.prompt({
+      const submitted = await this.handoff(featureId, runId, () => sessions.prompt({
         sessionID: sessionId,
         text: header + rendered.text + fixEvidence,
         agent: role.agent,
         ...(role.model !== undefined ? { model: role.model } : {}),
-      })
+      }))
+      if (submitted === null) await this.fenceOrFail(featureId, runId, jobId, step.id, "cancellation_during_uncertain_write", "Initial prompt withheld")
     } catch (err) {
+      if (state.admitted && !(err instanceof NoLiveRunnerError)) {
+        store.markEscalated(featureId, "dispatch_uncertain")
+        await this.fenceOrFail(featureId, runId, jobId, step.id, "lost_prompt_response", "Initial prompt outcome unknown")
+        return
+      }
       // Secret-safe diagnostics: a prompt exception's message can embed
       // a huge upstream error body carrying a Bearer token/api_key/
       // password (a proxy or provider echoing the failed request back)
@@ -803,6 +829,35 @@ export class Engine {
         { kind: "step.failed", jobId, stepId: step.id, reason },
       )
     }
+  }
+
+  // Start the operation under the host lock. Do not hold it while the worker runs.
+  private async handoff<T>(id: string, runId: string, send: () => Promise<T>): Promise<T | null> {
+    const { store, corrections } = this.deps
+    const authority = corrections?.admissionAuthority
+    const current = store.correctionIdentity(id)
+    if (!current) return null
+    if (!current.state.admitted) {
+      if (store.admission(id) || store.legacyStartBlocked(id)) return null
+      return send()
+    }
+    if (!authority || !corrections) { store.markEscalated(id, "authority_unavailable"); return null }
+    let started: { result: Promise<T> } | null = null
+    try {
+      started = await authority.exclusive(current.project, async () => {
+        const snapshot = this.deps.workflows(current.project)
+        const failure = snapshot ? await admissionFailure(store, corrections, authority, id, snapshot) : "authority_unavailable"
+        if (failure) { store.markEscalated(id, failure); return null }
+        const latest = store.correctionIdentity(id)
+        const run = store.getRunById(runId)
+        if (!latest || latest.revision !== current.revision || !["running", "waiting_human"].includes(latest.state.status) ||
+            run?.featureId !== id || run.status !== "running" || latest.state.jobs[run.jobId]?.currentStep !== run.stepId) return null
+        const result = send()
+        void result.catch(() => {})
+        return { result }
+      })
+    } catch { store.markEscalated(id, "authority_unavailable") }
+    return started ? started.result : null
   }
 
   private async initialPromptAllowed(featureId: string, snapshot: WorkflowSnapshot, job: string, step: AgentStep, runId: string) {
@@ -900,14 +955,18 @@ export class Engine {
       (recoverNotes !== null ? `[conductor] This step was recovered by an operator. Operator notes:\n${recoverNotes}\n\n` : "")
 
     try {
-      await acpSessions.prompt({
+      const submitted = await this.handoff(featureId, runId, () => acpSessions.prompt({
         sessionID: sessionId,
         text: header + promptText,
         agent: role.agent,
         ...(role.model !== undefined ? { model: role.model } : {}),
         operationId: deriveOperationLogicalKey("prompt", { runId }),
         purpose: "initial",
-      })
+      }))
+      if (submitted === null) {
+        await this.fenceOrFail(featureId, runId, jobId, step.id, "cancellation_during_uncertain_write", "Initial prompt withheld")
+        return
+      }
       // A resolved `void`/`{kind:"submitted"}` both mean "engine calls
       // return after bounded write submission ... not turn completion"
       // (D7) — the actual turn outcome is observed later via
@@ -915,6 +974,7 @@ export class Engine {
       // awaited here.
     } catch (err) {
       if (!(err instanceof RunnerOperationError) || err.delivery === "unknown") {
+        if (store.getFeature(featureId)?.admitted) store.markEscalated(featureId, "dispatch_uncertain")
         await this.fenceOrFail(featureId, runId, jobId, step.id, "lost_prompt_response", err instanceof RunnerOperationError ? err.diagnostic : `${label} prompt outcome unknown`)
         return
       }
@@ -1116,7 +1176,7 @@ export class Engine {
 
   private async executeCommand(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: CommandStep): Promise<void> {
     const { store, process } = this.deps
-    const revision = store.clarification(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
+    const revision = store.deliveryGuard(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
     if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
     const state = store.getFeature(featureId)
     if (!state) return
@@ -1144,12 +1204,13 @@ export class Engine {
       for (const raw of step.run) {
         if (controller.signal.aborted) return
         const command = renderTemplate(raw, context).text
-        const result = await process.shell(command, {
+        const result = await this.handoff(featureId, runId, () => process.shell(command, {
           cwd,
           signal: controller.signal,
           env: { CONDUCTOR_OUTPUT: outputPath },
           ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
-        })
+        }))
+        if (!result) return
         // The interleaved capture becomes the run's narrative log — the
         // failure `reason` below keeps carrying the output tail exactly as
         // before; the log supplements it, never replaces it.
@@ -1198,7 +1259,7 @@ export class Engine {
 
   private async executeAction(featureId: string, snapshot: WorkflowSnapshot, jobId: string, step: ActionStep): Promise<void> {
     const { store } = this.deps
-    const revision = store.clarification(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
+    const revision = store.deliveryGuard(featureId) ? store.correctionIdentity(featureId)!.revision : undefined
     if (revision !== undefined && !await this.checkCorrection(featureId, snapshot, jobId, step)) return
     const state = store.getFeature(featureId)
     if (!state) return
@@ -1280,12 +1341,12 @@ export class Engine {
       if (text !== "") store.appendRunLog(runId, [{ source: "action", text }])
     }
     const execution = (async () => {
-      const publication = store.clarification(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
+      const publication = store.deliveryGuard(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
       const revision = publication ? store.correctionIdentity(featureId)?.revision : undefined
       try {
         const result = publication
           ? await publishCorrected(store, this.deps.corrections!, runId, binding, ctx).catch(() => null)
-          : await actions.execute(binding, ctx, { runLog })
+          : await this.handoff(featureId, runId, () => actions.execute(binding, ctx, { runLog }))
         if (publication && (revision === undefined || store.correctionIdentity(featureId)?.revision !== revision)) return
         if (result?.ok === "repair") {
           const current = store.correctionIdentity(featureId)
@@ -1853,7 +1914,7 @@ export class Engine {
       const answerSnapshot = answerState ? this.deps.workflows(answerState.projectDir) : undefined
       const answerStep = answerSnapshot ? findStep(answerSnapshot.workflow, run.jobId, run.stepId) : undefined
       const answerRole = answerStep?.type === "agent" ? answerSnapshot!.workflow.roles[answerStep.role] : undefined
-      const receipt = store.clarification(run.featureId)
+      const receipt = store.deliveryGuard(run.featureId)
       if (receipt) {
         const allowed = answerSnapshot && answerStep?.type === "agent" &&
           await this.checkCorrection(run.featureId, answerSnapshot, run.jobId, answerStep, run.id)
@@ -1864,7 +1925,7 @@ export class Engine {
           return { kind: "not_claimed" }
         }
       }
-      const promptResult = await sessionClient.prompt({
+      const promptResult = await this.handoff(run.featureId, run.id, () => sessionClient.prompt({
         sessionID: sessionId!,
         text:
           `[conductor] The human answered your question:\n\n${claimed.notes}\n\n` +
@@ -1878,7 +1939,11 @@ export class Engine {
         ...(keyed
           ? { operationId: deriveOperationLogicalKey("answer", { runId: run.id, deliveryToken: claimed.deliveryToken }), purpose: "answer" as const }
           : {}),
-      })
+      }))
+      if (promptResult === null) {
+        store.releaseAnswerDelivery(claimed.id)
+        return { kind: "not_claimed" }
+      }
       if (isAcp && promptResult) {
         // D5/D7: local write submitted, NOT yet confirmed delivered —
         // open but non-reclaimable. The matching turn's eventual
@@ -2009,7 +2074,7 @@ export class Engine {
     const snapshot = this.deps.workflows(state.projectDir)
     if (!snapshot) return `no valid workflow for "${state.projectDir}"`
 
-    if (state.clarified) {
+    if (state.admitted || state.clarified) {
       const revision = store.correctionIdentity(featureId)?.revision
       for (const { jobId, stepId } of waiting) {
         const step = findStep(snapshot.workflow, jobId, stepId)
@@ -2051,7 +2116,7 @@ export class Engine {
     const { store } = this.deps
     const state = store.getFeature(featureId)
     if (!state || state.status !== "escalated") return null
-    if (state.clarified) return []
+    if (state.admitted || state.clarified) return []
     const snapshot = this.deps.workflows(state.projectDir)
     if (!snapshot) return null
     return this.recoveryCandidates(featureId, state, snapshot).map(({ jobId, stepId }) => ({ jobId, stepId }))
@@ -2229,7 +2294,7 @@ export class Engine {
   }> {
     const { store, log } = this.deps
     const selectionForms = [input.target !== undefined, input.targets !== undefined, input.all === true].filter(Boolean).length
-    if (store.clarification(featureId)) return { ok: false, message: "Recovery cannot reset a corrected delivery." }
+    if (store.deliveryGuard(featureId)) return { ok: false, message: "Recovery cannot reset a corrected delivery." }
     if (selectionForms > 1) {
       return { ok: false, message: 'pass exactly one of "target", "targets", or "all" — they cannot be combined' }
     }
@@ -2370,6 +2435,23 @@ export class Engine {
   }
 
   async resume(featureId: string): Promise<void> {
+    const { store, corrections } = this.deps
+    const state = store.getFeature(featureId)
+    if (state?.admitted) {
+      const authority = corrections?.admissionAuthority
+      if (!authority || !corrections) { store.markEscalated(featureId, "authority_unavailable"); return }
+      const allowed = await authority.exclusive(state.projectDir, async () => {
+        const snapshot = this.deps.workflows(state.projectDir)
+        const failure = snapshot ? await admissionFailure(store, corrections, authority, featureId, snapshot) : "authority_unavailable"
+        if (failure) { store.markEscalated(featureId, failure); return false }
+        if (store.admission(featureId)?.dispatch === "pending") {
+          if (store.getFeature(featureId)?.status === "paused") store.applyTransition(featureId, { kind: "human.resumed" }, { decisions: [], patch: { status: "running" } })
+          return false
+        }
+        return store.admission(featureId)?.dispatch === "handled"
+      })
+      if (!allowed) return
+    }
     if (this.deps.store.hasBlockingRunnerFence(featureId)) throw new Error("Uncertain execution requires cleanup-aware recover, not resume")
     await this.dispatch(featureId, { kind: "human.resumed" })
   }
@@ -2444,9 +2526,47 @@ export class Engine {
     }
   }
 
+  private async dispatchAdmission(input: FeatureState) {
+    const { store, corrections } = this.deps
+    const authority = corrections?.admissionAuthority
+    const { id, projectDir } = input
+    const owner = randomUUID()
+    if (!authority || !corrections) return store.markEscalated(id, "authority_unavailable")
+    try {
+      const plan = await authority.exclusive(projectDir, async () => {
+        const start = store.admission(id)
+        if (start?.dispatch === "claimed" && start.owner) {
+          if (await authority.dispatchLost(projectDir, start.generation, start.owner) === true) store.settleDispatch(id, start.owner, true)
+          return
+        }
+        if (start?.dispatch !== "pending" || store.getFeature(id)?.status !== "running") return
+        const snapshot = this.deps.workflows(projectDir)
+        const failure = snapshot ? await admissionFailure(store, corrections, authority, id, snapshot) : "authority_unavailable"
+        if (!snapshot || failure) {
+          store.markEscalated(id, failure ?? "authority_unavailable")
+          return
+        }
+        const transition = interpret(snapshot.workflow, input, { kind: "feature.start" })
+        if (store.claimDispatch(id, owner, start.generation, transition)) return { snapshot, transition }
+      })
+      if (!plan) return
+      await this.dispatchDecisions(id, plan.snapshot, plan.transition.decisions)
+      store.settleDispatch(id, owner, false)
+    } catch {
+      if (!store.settleDispatch(id, owner, true) && store.admission(id)?.dispatch === "pending") store.markEscalated(id, "authority_unavailable")
+    }
+  }
+
   private async reconcileFeature(input: FeatureState): Promise<void> {
     const { store, log, clock } = this.deps
-    if (store.clarification(input.id) && (input.status === "escalated" || !this.deps.corrections)) return
+    const admission = store.admission(input.id)
+    if (input.admitted && !admission) { store.markEscalated(input.id, "contract_changed"); return }
+    if (admission && admission.dispatch !== "handled") {
+      if (input.status === "running" || admission.dispatch === "claimed") await this.dispatchAdmission(input)
+      return
+    }
+    if (admission && !this.deps.corrections?.admissionAuthority) { store.markEscalated(input.id, "authority_unavailable"); return }
+    if (store.deliveryGuard(input.id) && (input.status === "escalated" || !this.deps.corrections)) return
     // Fence notifications need no workflow; drain them even while the
     // operator is repairing an unavailable project configuration.
     let fenceAction = store.getPendingRunAction(input.id)
@@ -2736,7 +2856,7 @@ export class Engine {
           await this.reconcileActionRun(feature, snapshot, jobId, step, active)
         }
       } else if (step.type === "action" && !this.actionRuns.has(active.id)) {
-        if (store.clarification(feature.id)?.publication.some(b => b.job === jobId && b.step === stepId)) {
+        if (store.deliveryGuard(feature.id)?.publication.some(b => b.job === jobId && b.step === stepId)) {
           const current = store.correctionIdentity(feature.id)
           if (current) store.stopPublication(feature.id, active.id, current.revision)
           return
@@ -2765,7 +2885,7 @@ export class Engine {
     step: ActionStep,
     active: RunSummary,
   ): Promise<void> {
-    if (this.deps.store.clarification(feature.id) && !await this.checkCorrection(feature.id, snapshot, jobId, step, active.id)) return
+    if (this.deps.store.deliveryGuard(feature.id) && !await this.checkCorrection(feature.id, snapshot, jobId, step, active.id)) return
     const binding = actionBindingsForReconciler(snapshot.actionBindings).get(jobId, step.id)
     if (!binding) {
       const reason = `action "${step.uses}" has no resolved binding for job "${jobId}" step "${step.id}" (workflow changed since load?)`
@@ -2977,7 +3097,7 @@ export class Engine {
 
   private async nudgeAgentRun(feature: FeatureState, snapshot: WorkflowSnapshot, active: RunSummary, maxNudges: number): Promise<void> {
     if (!active.sessionId) return
-    const receipt = this.deps.store.clarification(feature.id)
+    const receipt = this.deps.store.deliveryGuard(feature.id)
     const step = findStep(snapshot.workflow, active.jobId, active.stepId)
     if (receipt && (step?.type !== "agent" || !await this.checkCorrection(feature.id, snapshot, active.jobId, step, active.id))) return
     const transport = this.deps.store.getRunnerBinding(active.id)?.transport
@@ -2989,8 +3109,8 @@ export class Engine {
     const role = step?.type === "agent" ? snapshot.workflow.roles[step.role] : undefined
     const rejection = this.reportRejections(active.id)?.last
     try {
-      await sessionClient.prompt({
-        sessionID: active.sessionId,
+      await this.handoff(feature.id, active.id, () => sessionClient.prompt({
+        sessionID: active.sessionId!,
         text: (rejection !== undefined
           ? `[conductor] No report has been accepted for step "${active.stepId}" yet. Your last report was rejected: ` +
             `${rejection}\nThe tool is working; the payload was invalid. Fix exactly that field and call the report ` +
@@ -3003,7 +3123,7 @@ export class Engine {
         ...(keyed
           ? { operationId: deriveOperationLogicalKey("nudge", { runId: active.id, nudgeOrdinal: nudgeNo }), purpose: "nudge" as const }
           : {}),
-      })
+      }))
     } catch (err) {
       if (keyed && (!(err instanceof RunnerOperationError) || err.delivery === "unknown")) {
         // D6: an uncertain nudge delivery is exactly the same durable

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { admissionFailure } from "./admission.ts"
 import type { ActionRunContext, PipelineEvent } from "@conductor/core"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import { scenarioDigest, type CorrectionEnvironment, type PublicationRequest } from "./correction.ts"
@@ -10,11 +11,12 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
   binding: ResolvedActionBinding, ctx: ActionRunContext): Promise<ActionHostExecuteResult | null |
     { ok: "repair"; revision: number; event: Extract<PipelineEvent, { kind: "publication.failed_check" }> }> {
   const { featureId, jobId, stepId, inputs } = ctx
-  return env.exclusive(featureId, async () => {
-    const receipt = store.clarification(featureId)
+  const authority = env.admissionAuthority
+  const publish = async () => {
+    const receipt = store.deliveryGuard(featureId)
     const current = store.correctionIdentity(featureId)
     const publisher = env.publisher
-    if (!publisher || !current || !receipt || !current.state.clarified || current.state.status !== "running" ||
+    if (!publisher || !current || !receipt || !(current.state.admitted || current.state.clarified) || current.state.status !== "running" ||
         current.state.jobs[jobId]?.currentStep !== stepId || current.state.worktree !== ctx.workdir ||
         store.getActiveRunForStep(featureId, jobId, stepId)?.id !== runId) return null
     const { state, project, revision } = current
@@ -63,7 +65,12 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
       request.resolveThreads = inputs.resolve_threads !== false
       request.deleteBranch = inputs.delete_branch !== false
     }
-    const check = async () => canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) === canonical(decision)
+    const check = async () => {
+      if (!state.admitted) return canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) === canonical(decision)
+      const failure = authority ? await admissionFailure(store, env, authority, featureId, workflow.snapshot) : "authority_unavailable"
+      if (failure) store.stopPublication(featureId, runId, revision, failure)
+      return !failure
+    }
     if (!await check()) return null
     const verification = randomUUID()
     const evidence = await env.providers.evaluate(loaded.policy, { version: 1, runId: verification, candidate: proof.head,
@@ -88,5 +95,9 @@ export async function publishCorrected(store: Store, env: CorrectionEnvironment,
     if (request.operation === "merge" && (typeof result.outputs.merged_sha !== "string" ||
         !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.outputs.merged_sha))) return null
     return result
-  })
+  }
+  const state = store.getFeature(featureId)
+  if (!state?.admitted) return env.exclusive(featureId, publish)
+  if (!authority) return null
+  return authority.exclusive(state.projectDir, () => env.exclusive(featureId, publish))
 }

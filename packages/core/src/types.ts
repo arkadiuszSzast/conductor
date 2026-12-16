@@ -236,6 +236,7 @@ export interface TriggerEvent {
 }
 
 export interface FeatureState {
+  readonly admitted?: true
   readonly clarified?: true
   readonly id: string
   readonly title: string

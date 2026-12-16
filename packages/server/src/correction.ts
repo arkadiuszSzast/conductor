@@ -1,4 +1,5 @@
 import type { FeatureState } from "@conductor/core"
+import { admissionFailure } from "./admission.ts"
 import { canonical, contentDigest, CorrectionTrust, verifyWorkflow, type Signature } from "./correction-trust.ts"
 import type { ActionHostExecuteResult } from "./action-host.ts"
 import type { CorrectionProviders, DecisionRequest, Scenario } from "./correction-provider.ts"
@@ -39,6 +40,7 @@ export interface PublicationRequest {
 }
 
 export interface CorrectionEnvironment {
+  admissionAuthority?: import("./admission.ts").AdmissionAuthority
   publisher?: { publish(request: PublicationRequest): Promise<ActionHostExecuteResult> }
   termination?(target: Attempt): Promise<Termination | null>
   trust: CorrectionTrust
@@ -147,7 +149,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
   if (!auth) return "unauthorized"
   try {
     if (!payload || !valid(payload, project, feature)) return "scope_revision_required"
-    return await env.exclusive(feature, async () => {
+    const apply = () => env.exclusive(feature, async (): Promise<Refusal | ReturnType<Store["acceptCorrection"]>["status"]> => {
       if (authorize()?.caller !== auth.caller) return "unauthorized"
       const identity = { ...auth, requestId: request.requestId }
       const replay = store.correctionReplay(feature, identity)
@@ -181,6 +183,13 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
       if (!latestProof || canonical(latestProof) !== observed) return "unsafe_state"
       if (canonical(await env.providers.resolve(policy, d, count > 0)) !== canonical(decision)) return "decision_unverified"
       if (canonical(latestProof) !== observed) return "unsafe_state"
+      if (current.state.admitted) {
+        const authority = env.admissionAuthority
+        if (!authority || await admissionFailure(store, env, authority, feature, snapshot)) return "decision_unverified"
+        const start = store.admission(feature)!.signed.record
+        if (start.delivery.request.contract !== d.contract || scenarioDigest(proof) !== store.deliveryGuard(feature)?.scenarioDigest ||
+            (decision.value !== null && start.delivery.value !== null)) return "scope_revision_required"
+      }
       const latest = env.workflow(project)
       if (latest.state !== "valid" || latest.snapshot !== snapshot || !env.providers.load(env.policyPath, snapshot, digest) ||
           !verifyWorkflow(env.trust, current, snapshot.workflowDigest, policy.workflowDigest, proof.launch)) return "workflow_unverified"
@@ -189,5 +198,7 @@ export async function correct(store: Store, env: CorrectionEnvironment, feature:
         scenarioDigest: scenarioDigest(proof),
         roots: policy.restart, publication: policy.boundaries, policyDigest: digest, workflowDigest: policy.workflowDigest }).status
     })
+    if (!initial.state.admitted) return await apply()
+    return env.admissionAuthority ? await env.admissionAuthority.exclusive(project, apply) : "decision_unverified"
   } catch { return "unsafe_state" }
 }

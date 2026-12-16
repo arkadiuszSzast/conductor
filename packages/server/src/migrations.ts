@@ -1137,6 +1137,8 @@ export const migrations: readonly Migration[] = [
         authorization TEXT NOT NULL UNIQUE,
         generation TEXT NOT NULL UNIQUE,
         signed_record TEXT NOT NULL,
+        boundaries TEXT NOT NULL,
+        dispatch_owner TEXT,
         dispatch TEXT NOT NULL CHECK(dispatch IN ('pending','claimed','handled','uncertain'))
       )`)
     },

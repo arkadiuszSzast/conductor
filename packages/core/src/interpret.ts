@@ -44,13 +44,13 @@ export function interpret(
   state: FeatureState,
   event: PipelineEvent,
 ): Transition {
-  if (state.clarified && state.status === "escalated" && event.kind !== "human.abandoned") {
+  if ((state.admitted || state.clarified) && state.status === "escalated" && event.kind !== "human.abandoned") {
     return noopTransition("corrected delivery escalated")
   }
   switch (event.kind) {
     case "publication.failed_check": {
       const { gate, jobId, stepId } = event
-      if (!state.clarified || state.status !== "running" || state.jobs[jobId]?.currentStep !== stepId) return noopTransition("stale publication check")
+      if (!(state.admitted || state.clarified) || state.status !== "running" || state.jobs[jobId]?.currentStep !== stepId) return noopTransition("stale publication check")
       const job = findJob(workflow, gate.job)
       const step = job && findStep(job, gate.step)
       const route = step?.outcomes[gate.outcome]
@@ -423,7 +423,7 @@ function rerunJobs(
     }
   }
 
-  if (state.clarified) {
+  if (state.admitted || state.clarified) {
     for (const [id, patch] of Object.entries(jobPatches)) {
       const previous = state.jobs[id]
       const steps: Record<string, StepPatch> = {}
@@ -433,7 +433,7 @@ function rerunJobs(
         reruns: { ...previous?.reruns, ...patch.reruns } }
     }
   }
-  const waiting = state.clarified && decisions.some(d => d.kind === "wait_human")
+  const waiting = (state.admitted || state.clarified) && decisions.some(d => d.kind === "wait_human")
   return { decisions, patch: { status: waiting ? "waiting_human" : "running", jobs: jobPatches }, feedback }
 }
 
@@ -781,7 +781,7 @@ function onJobFailed(
 }
 
 function onResumed(workflow: WorkflowDef, state: FeatureState): Transition {
-  if (state.clarified && (Object.values(state.jobs).some(job => job.status === "failed") ||
+  if ((state.admitted || state.clarified) && (Object.values(state.jobs).some(job => job.status === "failed") ||
       !Object.values(state.jobs).some(job => job.status === "running" && job.currentStep !== null))) {
     return noopTransition("no corrected work can resume")
   }

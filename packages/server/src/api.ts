@@ -406,7 +406,7 @@ function parseStatusFilter(raw: string): FeatureStatus[] | null {
  *  (always feature-scoped) plus the plugin subsystem's own invalidation,
  *  which has no feature to scope to — subscribers refetch the plugin
  *  listing on it exactly as they refetch feature state on a `StoreChange`. */
-type SseChangeFrame = StoreChange | { readonly kind: "plugins" }
+type SseChangeFrame = StoreChange | { readonly kind: "plugins" | "queue" }
 
 export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   const { store, engine, health, resolveWorkflow, workflowStatus, registerProject, runners, plugins, logger, changeQueue, testNotifications } = deps
@@ -442,7 +442,9 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }, config.sseKeepAliveMs ?? SSE_KEEPALIVE_MS)
   ;(keepAlive as { unref?: () => void }).unref?.()
 
-  const unsubscribe = store.onChange(broadcast)
+  const unsubscribeFeatures = store.onChange(broadcast)
+  const unsubscribeQueue = store.onQueueChange(() => broadcast({ kind: "queue" }))
+  const unsubscribe = () => { unsubscribeFeatures(); unsubscribeQueue() }
   const unsubscribePlugins = plugins?.subscribe(() => broadcast({ kind: "plugins" }))
 
   const error = (requestId: string, code: ApiErrorCode, message: string): Response =>
@@ -519,6 +521,18 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     if (status === undefined) return null
     if (status.state !== "valid" && status.state !== "stale") return null
     return { name: status.snapshot.workflow.name, stale: status.state === "stale" }
+  }
+
+  function protectionView(state: FeatureState) {
+    if (state.admitted) return { protectedStart: true, dispatch: store.admission(state.id)?.dispatch ?? "unknown" }
+    if (state.status === "paused" && store.legacyStartBlocked(state.id)) return { startRefusal: "legacy_correction_required" }
+    return {}
+  }
+
+  function queueRefusals(project: string) {
+    return store.getQueue(project).entries.flatMap(entry => entry.status === "invalid" && entry.state?.kind === "invalid"
+      ? entry.state.diagnostics.filter(d => d.kind === "start-failed" && ["authority_unavailable", "admission_refused", "project_identity_unknown"].includes(d.message))
+        .map(d => ({ change: entry.change, reason: d.message })) : [])
   }
 
   function featurePayload(featureId: string): unknown {
@@ -605,6 +619,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     return {
       feature: {
         ...feature,
+        ...protectionView(feature),
         activity,
         attention: troubled ? attention : null,
         escalation: store.getEscalation(featureId),
@@ -825,8 +840,10 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(
           200,
           {
+            ...(project && store.startProtection(project) === "protected" ? { protectedStart: true, refusals: queueRefusals(project) } : {}),
             features: records.map(record => ({
               ...record.state,
+              ...protectionView(record.state),
               escalation: store.getEscalation(record.state.id),
               currentStep: currentStepOf(record.state),
               createdAt: record.createdAt,
@@ -995,7 +1012,9 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
   }
 
   function queueEntryPayload(entry: QueueEntryRecord, local: LocalChanges): unknown {
+    const state = entry.featureId && store.getFeature(entry.featureId)
     return {
+      ...(state && state.admitted ? { ...protectionView(state), escalation: store.getEscalation(state.id) } : {}),
       id: entry.id,
       change: entry.change,
       position: entry.position,
@@ -1018,6 +1037,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       .sort((a, b) => b.timeUpdated - a.timeUpdated || b.position - a.position)
       .slice(0, MAX_FINAL_QUEUE_ENTRIES)
     return {
+      ...(store.startProtection(projectDir) === "protected" ? { protectedStart: true } : {}),
       settings: { paused: snapshot.settings.paused, parallelism: snapshot.settings.parallelism },
       entries: [...live, ...merged].map(entry => queueEntryPayload(entry, local)),
     }
@@ -1244,7 +1264,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     return json(
       200,
       {
-        ...(protection === "protected" ? { protectedStart: true } : {}),
+        ...(protection === "protected" ? { protectedStart: true, refusals: queueRefusals(status.snapshot.projectDir) } : {}),
         name: workflow.name,
         stale: status.state === "stale",
         jobs,
@@ -1443,7 +1463,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       // an ACTIVE status, and a later resume would restart the DAG.
       case "pause":
       case "abandon": {
-        if (action === "pause" && feature.clarified && feature.status === "escalated") return error(requestId, "conflict", "The corrected delivery escalated.")
+        if (action === "pause" && (feature.admitted || feature.clarified) && feature.status === "escalated") return error(requestId, "conflict", "The protected delivery escalated.")
         if (feature.status === "done" || feature.status === "abandoned") {
           return error(requestId, "conflict", `feature is already ${feature.status}`)
         }
@@ -1452,7 +1472,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
         return json(200, featurePayload(featureId), requestId)
       }
       case "resume":
-        if (feature.clarified && feature.status !== "paused") return error(requestId, "conflict", "Only a paused corrected delivery can resume.")
+        if ((feature.admitted || feature.clarified) && feature.status !== "paused") return error(requestId, "conflict", "Only a paused protected delivery can resume.")
         if (store.hasBlockingRunnerFence(featureId)) return error(requestId, "conflict", "Uncertain execution requires recover with acknowledgeUncertain and cleanup evidence; resume cannot clear a fence.")
         try {
           await engine.resume(featureId)
