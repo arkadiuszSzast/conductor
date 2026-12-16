@@ -38,6 +38,13 @@ Isolate the decision service, evidence service, reader and publisher from worker
 - **Executor.** Each command runs in its own cgroup. Termination is confirmed only when the cgroup is empty.
 - **Authority.** If the authority is unreachable, the delivery escalates with `authority_unavailable`. A signed `false` withdraws the approval. An unreachable authority at start parks the entry as `invalid` with `authority_unavailable`.
 
+The full Idlune rehearsal showed two host duties the daemon cannot perform for you:
+
+- **Fresh remote observation.** Read the remote branch for every inspection. An observation older than the configured age gives `remote: unknown`, and publication refuses with `evidence_missing`.
+- **Reviewed head after an archive step.** A workflow can archive the change after review. Accept that commit as reviewed only when its parent was reviewed and it changes nothing outside `openspec/`. The inspector separately proves the archive contents.
+
+Key the in-game evidence by the client tree that was played, not by the commit. An archive commit keeps the tree, so the evidence still applies; any change to the client tree requires new evidence.
+
 Removing the admit key from the trust file escalates every admitted delivery with `contract_changed`, because each handoff verifies the admission signature again. Rotate by adding the new key first. Remove the old key only after the in-flight deliveries end.
 
 After the merge step succeeds, the queue can mark the entry `merged` before cleanup runs. A confirmed merge step with a recorded `merged_sha` keeps the delivery valid for the remaining steps.
