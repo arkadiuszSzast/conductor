@@ -154,6 +154,7 @@ export interface Reconciler {
 }
 
 export interface DaemonDeps {
+  readonly deliveryHost?: (registry: WorkflowRegistry) => import("./correction.ts").CorrectionEnvironment
   /** Session runner. Absent → the daemon starts and reports the runner unavailable. */
   readonly sessions?: SessionClient
   readonly sessionFactory?: (store: Store, clock: Clock, observe: (operationId: string) => void) => {
@@ -277,6 +278,7 @@ export class Daemon {
   private storeInstance: Store | null = null
   private registryInstance: WorkflowRegistry | null = null
   private engineInstance: Engine | null = null
+  private deliveryEnvironment?: import("./correction.ts").CorrectionEnvironment
   private reconciler: Reconciler | null = null
   private timerHandle: unknown = null
   private queueTimerHandle: unknown = null
@@ -399,9 +401,11 @@ export class Daemon {
     const processRunner = this.deps.process ?? realProcessRunner
     const engineLogger = { log: (text: string) => this.log("info", text, { component: "engine" }) }
     const actionHost = new ActionHost(bundledHandlers, { process: processRunner, log: engineLogger })
+    this.deliveryEnvironment = this.deps.deliveryHost?.(this.registryInstance)
     this.engineInstance = new Engine(
       {
         store: this.storeInstance,
+        ...(this.deliveryEnvironment ? { corrections: this.deliveryEnvironment } : {}),
         ...(this.config.runners ? { runners: this.config.runners } : {}),
         ...(this.managed ? {
           acpSessions: this.managed.sessions,
@@ -737,6 +741,9 @@ export class Daemon {
     if (!this.queueSourcesInstance) throw new Error("daemon has not started")
     return this.queueSourcesInstance
   }
+
+  /** Pass this same instance to the API so both paths share the host locks. */
+  get corrections() { return this.deliveryEnvironment }
 
   /** The daemon's workflow registry — available once `start()` has constructed it. */
   get registry(): WorkflowRegistry {

@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import { computeActionDigest, interpret, type ActionManifest } from "@conductor/core"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { Daemon } from "./src/daemon.ts"
 import { CorrectionProviders, ProviderClient, ProviderService } from "./src/correction-provider.ts"
 import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.ts"
 import { realProcessRunner } from "./src/process.ts"
@@ -152,6 +153,79 @@ function fixture() {
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
+
+test("the daemon uses its registered workflow and host for a protected queue start", async () => {
+  const { dir, trust, install, policy, file, providers, save } = fixture()
+  const project = join(dir, "project")
+  const change = join(project, "openspec/changes/sample")
+  mkdirSync(change, { recursive: true })
+  writeFileSync(join(change, ".openspec.yaml"), "schema: spec-driven\n")
+  writeFileSync(join(change, "proposal.md"), "## Why\nCheck the queue.\n")
+  writeFileSync(join(project, "conductor.yaml"), `name: protected
+on: [manual]
+inputs:
+  change_slug: { type: string, required: true }
+roles: {}
+jobs:
+  work:
+    steps:
+      - id: check
+        command:
+          run: ["check {{ inputs.change_slug }}"]
+      - id: send
+        action:
+          uses: git/push@v1
+          with: { branch: local }
+`)
+  const admin = key("policy", "policy", project)
+  const issuer = key("admit", "admit", project)
+  install(admin.entry, issuer.entry)
+  const commands: string[] = []
+  const timer = { setInterval: () => ({}), clearInterval: () => {} }
+  const contract = "c".repeat(64)
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  let queue = ""
+  let issued = 0
+  const daemon = new Daemon({ databasePath: join(dir, "state.db"), projects: [project], heartbeatIntervalMs: 60000 }, {
+    scheduler: timer, changeQueueTimer: timer, logger: { log: () => {} },
+    process: { exec: async () => ({ code: 0, stdout: "", stderr: "", output: "" }), shell: async command => {
+      commands.push(command)
+      return { code: 0, stdout: "", stderr: "", output: "" }
+    } },
+    deliveryHost: registry => ({ trust, providers, policyPath: file, now: () => 1, exclusive: correctionLock(dir),
+      workflow: path => registry.getStatus(path),
+      inspect: async () => ({ queue, contract, scenarios, reserved: [], head: "a".repeat(40), clean: true,
+        isolated: true, stopped: true, unpublished: true, remote: "absent" }),
+      publisher: { publish: async () => { throw new Error("Missing publication evidence") } },
+      admissionAuthority: { exclusive: correctionLock(dir), current: async () => true,
+        revokeClaim: async () => false, dispatchLost: async () => false, issue: async target => {
+          issued++
+          const record: Admission = { target, authorization: "once", expiresAt: 100, base: "a".repeat(40), tree: "b".repeat(40),
+            title: "Approved", prompt: "Check the queue.", reserved: [], scope: { reference: "scope", revision: 1 },
+            delivery: { owner: "owner", value: null, request: { version: 1, project, queue, feature: "f", reference: "delivery",
+              revision: 2, contract, scenarios } } }
+          return { record, proof: issuer.proof(record) }
+        } },
+    }),
+  })
+  await daemon.start()
+  try {
+    const snapshot = daemon.registry.resolve(project)
+    expect(snapshot?.workflowDigest).toBeDefined()
+    const scoped = { ...policy, project, workflowDigest: snapshot!.workflowDigest }
+    save(scoped, admin.proof(scoped))
+    expect(daemon.store.enrollProject(project)).toBe(true)
+    queue = daemon.store.addEntry(project, "sample").id
+    await daemon.changeQueue.tick()
+    expect(issued).toBe(1)
+    expect(daemon.store.getQueueEntry(queue)?.featureId).toBe("f")
+    expect(commands).toEqual([])
+    await daemon.engine.reconcile()
+    await daemon.engine.settleActions()
+    expect(commands).toEqual(["check sample"])
+    expect(daemon.store.getEscalation("f")).toBe("evidence_missing")
+  } finally { await daemon.stop() }
+})
 
 test("signed admission commits the exact queue link once and rolls back an interrupted link", async () => {
   const { dir, trust, install, snapshot, policy, file, providers, save } = fixture()

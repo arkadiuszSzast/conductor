@@ -10,8 +10,8 @@
 
 ## 2. Enforcement
 
-- [ ] 2.1 [server] Resolve admission and clarification independently for all execution paths.
-- [ ] 2.2 [server] Apply evidence and repair rules before each publication.
+- [x] 2.1 [server] Resolve admission and clarification independently for all execution paths.
+- [x] 2.2 [server] Apply evidence and repair rules before each publication.
 - [x] 2.3 [test] Exercise races, withdrawal, STOP, missing providers, aliases, precommit crashes, uncertain dispatch, client feedback and legacy behavior.
 - [x] 2.4 [test] Prove refusal, repair, clarification and publication with temporary authorities and local repositories.
 - [x] 2.5 [docs] Describe enrollment, isolation and failure recovery.

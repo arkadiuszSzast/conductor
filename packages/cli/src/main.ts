@@ -191,6 +191,7 @@ function startDaemon(input: DaemonStartInput): DaemonProcessHandle {
       store: daemon.store,
       ...(input.daemon.runners ? { worker: { store: daemon.store, engine: daemon.engine, readiness, clock: { now: () => Date.now() } } } : {}),
       engine: daemon.engine,
+      ...(daemon.corrections ? { corrections: daemon.corrections } : {}),
       health: () => daemon.health(),
       testNotifications: () => daemon.testNotifications(),
       resolveWorkflow: daemon.registry.resolver,
