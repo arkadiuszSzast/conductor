@@ -766,7 +766,8 @@ for (const loseReply of [false, true]) test(`admitted delivery repairs before of
   const flow = { ...snapshot, projectDir: dir, workflow: workflow({
     edit: job([commandStep("edit", ["edit"])]),
     review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
-    work: job([step], ["review"]),
+    approval: job([humanStep("confirm", { prompt: "Check the revision.", outcomes: { approved: { kind: "next" } } })], ["review"]),
+    work: job([step], ["approval"]),
   }, {}) }
   const scoped = { ...policy, project: dir, restart: ["edit"], repair: { job: "review", step: "review", outcome: "reject" } }
   save(scoped, admin.proof(scoped))
@@ -834,6 +835,13 @@ for (const loseReply of [false, true]) test(`admitted delivery repairs before of
       expect(await clarify("twice")).not.toBe("accepted")
       await engine.resume("f")
     } else await engine.reconcile()
+    expect(store.getFeature("f")?.status).toBe("waiting_human")
+    await engine.approve("f", "First review")
+    await engine.settleActions()
+    expect(store.getFeature("f")?.status).toBe("waiting_human")
+    expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
+    expect(local.pushes()).toBe(0)
+    await engine.approve("f", "Review after repair")
     await engine.settleActions()
     await engine.reconcile()
     await engine.settleActions()

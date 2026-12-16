@@ -2074,8 +2074,8 @@ export class Engine {
     const snapshot = this.deps.workflows(state.projectDir)
     if (!snapshot) return `no valid workflow for "${state.projectDir}"`
 
+    const revision = store.correctionIdentity(featureId)?.revision
     if (state.admitted || state.clarified) {
-      const revision = store.correctionIdentity(featureId)?.revision
       for (const { jobId, stepId } of waiting) {
         const step = findStep(snapshot.workflow, jobId, stepId)
         if (state.status !== "waiting_human" || step?.type !== "human" ||
@@ -2086,18 +2086,34 @@ export class Engine {
       }
     }
     const allDecisions: Decision[] = []
-    for (const { jobId, stepId } of waiting) {
-      const current = store.getFeature(featureId)
-      if (!current) break
-      // Merge over the step's existing outputs (the reserved `prompt`
-      // written at arm time) — `step.completed` replaces outputs wholesale.
-      const existing = current.jobs[jobId]?.steps[stepId]?.outputs ?? {}
-      const event: PipelineEvent = { kind: "step.completed", jobId, stepId, outcome, outputs: { ...existing, notes } }
-      const transition = interpret(snapshot.workflow, current, event)
-      store.applyTransition(featureId, event, transition)
-      log.log(`feature=${state.slug} event=${event.kind} → ${transition.decisions.map(decisionLabel).join(",")}`)
-      allDecisions.push(...transition.decisions)
+    const record = () => {
+      for (const { jobId, stepId } of waiting) {
+        const current = store.getFeature(featureId)
+        if (!current) break
+        // Keep the prompt that the reviewer saw.
+        const existing = current.jobs[jobId]?.steps[stepId]?.outputs ?? {}
+        const event: PipelineEvent = { kind: "step.completed", jobId, stepId, outcome, outputs: { ...existing, notes } }
+        const transition = interpret(snapshot.workflow, current, event)
+        store.applyTransition(featureId, event, transition)
+        log.log(`feature=${state.slug} event=${event.kind} → ${transition.decisions.map(decisionLabel).join(",")}`)
+        allDecisions.push(...transition.decisions)
+      }
+      return true
     }
+    if (state.admitted) {
+      const env = this.deps.corrections
+      const authority = env?.admissionAuthority
+      const accepted = env && authority && await authority.exclusive(state.projectDir, async () => {
+        const failure = await admissionFailure(store, env, authority, featureId, snapshot)
+        if (store.correctionIdentity(featureId)?.revision !== revision) return false
+        if (failure) { store.markEscalated(featureId, failure); return false }
+        return record()
+      }).catch(() => {
+        if (store.correctionIdentity(featureId)?.revision === revision) store.markEscalated(featureId, "authority_unavailable")
+        return false
+      })
+      if (!accepted) return "Cannot verify the current approval. Check the delivery before you try again."
+    } else record()
     await this.dispatchDecisions(featureId, snapshot, allDecisions)
     const after = store.getFeature(featureId)
     return `${verb}${notes.length > 0 ? " (notes recorded)" : ""}. Feature "${state.title}" is now: ${after?.status ?? state.status}.`
