@@ -3234,6 +3234,11 @@ export class Engine {
     const silence = this.deps.clock.now() - lastActivity
     if (silence > ttlMs) {
       this.idleCycles.delete(active.id)
+      if (feature.admitted && this.deps.store.getOpenAnswerDelivery(active.id)?.status === "submitted") {
+        this.deps.store.markEscalated(feature.id, "dispatch_uncertain")
+        await this.fenceOrFail(feature.id, active.id, active.jobId, active.stepId, "lost_answer_response", "Answer confirmation timed out")
+        return
+      }
       if (isAcp) {
         this.deps.log.log(`reconcile ${feature.slug}: run ${active.id} (step ${active.stepId}) exceeded TTL — fencing (no-report timeout)`)
         await this.fenceOrFail(feature.id, active.id, active.jobId, active.stepId, "no_report_timeout", `ACP run exceeded ${Math.round(silence / 60000)} min without a report`)

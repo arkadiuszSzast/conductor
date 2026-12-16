@@ -344,7 +344,7 @@ test("signed admission commits the exact queue link once and rolls back an inter
   } finally { peer.close(); db.close() }
 })
 
-for (const interruption of ["withdrawn", "unavailable", "lost response", "resume outage", "lost answer"] as const) {
+for (const interruption of ["withdrawn", "unavailable", "lost response", "resume outage", "lost answer", "answer timeout"] as const) {
   test(`admitted session: ${interruption} prevents replay`, async () => {
     const { dir: project, trust, install, snapshot, policy, file, providers, save, step } = fixture()
     const admin = key("policy", "policy", project)
@@ -386,12 +386,18 @@ for (const interruption of ["withdrawn", "unavailable", "lost response", "resume
           remote: "absent", unpublished: true, isolated: true, stopped: true }),
         publisher: { publish: async () => { throw new Error("unexpected publication") } } }
       expect(await admitQueued(store, env, authority, project, queue, "test", "one")).not.toBeNull()
-      const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
+      let elapsed = 0
+      const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: () => Date.now() + elapsed },
         log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected action") } },
         sessions: { createSession: async () => { sessions++; return { id: "new" } },
           prompt: async input => {
             prompts.push(input.text)
-            if (interruption === "lost answer" && prompts.length === 1) return
+            if ((interruption === "lost answer" || interruption === "answer timeout") && prompts.length === 1) return
+            if (interruption === "answer timeout") {
+              elapsed = 86400000
+              await engine.reconcile()
+              return
+            }
             throw new Error("lost response")
           },
           status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
@@ -406,7 +412,7 @@ for (const interruption of ["withdrawn", "unavailable", "lost response", "resume
         return
       }
       await engine.reconcile()
-      if (interruption === "lost answer") {
+      if (interruption === "lost answer" || interruption === "answer timeout") {
         const runId = store.getActiveRun("f")!.id
         await engine.report({ runId, ask: "Which label?" })
         await engine.answer(runId, "Keep the approved row")
