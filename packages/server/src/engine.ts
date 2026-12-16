@@ -3104,12 +3104,13 @@ export class Engine {
     const keyed = Engine.keyedTransport(transport)
     const sessionClient = this.sessionClientFor(transport)
     if (!sessionClient) return
-    const nudgeNo = this.deps.store.incrementNudges(active.id)
-    this.deps.log.log(`reconcile ${feature.slug}: run ${active.id} without report — nudge ${nudgeNo}/${maxNudges}`)
     const role = step?.type === "agent" ? snapshot.workflow.roles[step.role] : undefined
     const rejection = this.reportRejections(active.id)?.last
     try {
-      await this.handoff(feature.id, active.id, () => sessionClient.prompt({
+      await this.handoff(feature.id, active.id, () => {
+        const nudgeNo = this.deps.store.incrementNudges(active.id)
+        this.deps.log.log(`reconcile ${feature.slug}: run ${active.id} without report — nudge ${nudgeNo}/${maxNudges}`)
+        return sessionClient.prompt({
         sessionID: active.sessionId!,
         text: (rejection !== undefined
           ? `[conductor] No report has been accepted for step "${active.stepId}" yet. Your last report was rejected: ` +
@@ -3123,7 +3124,8 @@ export class Engine {
         ...(keyed
           ? { operationId: deriveOperationLogicalKey("nudge", { runId: active.id, nudgeOrdinal: nudgeNo }), purpose: "nudge" as const }
           : {}),
-      }))
+        })
+      })
     } catch (err) {
       if (keyed && (!(err instanceof RunnerOperationError) || err.delivery === "unknown")) {
         // D6: an uncertain nudge delivery is exactly the same durable

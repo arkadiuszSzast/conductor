@@ -673,6 +673,28 @@ describe("invalidation store: snapshot stability", () => {
 })
 
 describe("invalidation store: foreground resume and reconnect resync", () => {
+  it("refreshes protected refusals on queue events and after missed events", async () => {
+    let reason = "admission_refused"
+    const { client } = makeStack({
+      "/v1/projects/workflow": () => ({ protectedStart: true, refusals: [{ change: "sample", reason }] }),
+      "/v1/features": () => ({ features: [] }),
+      "/v1/health": health,
+    })
+    const store = new DataSource({ client })
+    const stream = store as unknown as { onFrame(frame: { type: "hello"; requestId: string } | { type: "change"; change: { kind: "queue" } }): void }
+    stream.onFrame({ type: "hello", requestId: "first" })
+    await store.refetchWorkflow("/project")
+    expect(JSON.stringify(store.getWorkflow("/project"))).toContain(reason)
+    reason = "authority_unavailable"
+    stream.onFrame({ type: "change", change: { kind: "queue" } })
+    await settle()
+    expect(JSON.stringify(store.getWorkflow("/project"))).toContain(reason)
+    reason = "admission_refused"
+    stream.onFrame({ type: "hello", requestId: "again" })
+    await settle()
+    expect(JSON.stringify(store.getWorkflow("/project"))).toContain(reason)
+    expect(JSON.stringify(store.getWorkflow("/project"))).not.toContain("authority_unavailable")
+  })
   const health = () => ({ alive: true, ready: true, phase: "ready", database: { path: "", migrated: true, appliedNow: [], knownMigrations: 0 }, heartbeat: { intervalMs: 0, running: true, inFlight: false, lastStartedAt: null, lastCompletedAt: null, lastError: null, cycles: 0 }, projects: [], runner: "available" })
 
   it("a second hello (reconnect) refetches the list and the open feature, since invalidations were missed", async () => {

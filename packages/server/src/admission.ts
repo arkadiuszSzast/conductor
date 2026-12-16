@@ -76,7 +76,8 @@ export async function admissionFailure(store: Store, env: CorrectionEnvironment,
   id: string, snapshot: WorkflowSnapshot) {
   const start = store.admission(id)
   const state = store.getFeature(id)
-  if (!start || !state?.admitted || !!state.clarified !== !!store.clarification(id)) return "contract_changed"
+  if (!start || !state?.admitted || !!state.clarified !== !!store.clarification(id) ||
+      !["pending", "claimed", "handled"].includes(start.dispatch)) return "contract_changed"
   const { target, delivery, title, prompt } = start.signed.record
   const entry = store.getQueueEntry(start.queue)
   if (!entry || entry.featureId !== id || entry.status !== "running" || entry.projectDir !== state.projectDir ||
@@ -90,7 +91,12 @@ export async function admissionFailure(store: Store, env: CorrectionEnvironment,
   const clarification = store.clarification(id)
   if (clarification) {
     const { decision } = clarification
+    const known = new Set(delivery.request.scenarios.map(canonical))
+    const open = new Set(start.signed.record.reserved.map(canonical))
     if (clarification.policyDigest !== target.policyDigest || clarification.workflowDigest !== target.workflowDigest ||
+        canonical(clarification.publication) !== canonical(start.publication) || !validDecisionRequest(decision.request) ||
+        !decision.request.scenarios.every(s => known.has(canonical(s)) && (decision.value === null ||
+          (delivery.value === null && open.has(canonical(s))))) ||
         clarification.scenarioDigest !== store.deliveryGuard(id)?.scenarioDigest || decision.request.contract !== delivery.request.contract ||
         decision.request.feature !== id || decision.request.queue !== entry.id || decision.request.project !== state.projectDir) return "contract_changed"
     if (canonical(await env.providers.resolve(loaded.policy, decision.request, decision.value !== null)) !== canonical(decision)) return "approval_withdrawn"
