@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { DeliveryProof, PublicationRequest } from "./correction.ts"
@@ -16,7 +17,9 @@ export function trustedGit(process: ProcessRunner, gitDir: string) {
   return async (...args: string[]) => {
     const result = await process.exec(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
       "-c", "core.attributesFile=/dev/null", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
-      "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "-c", "receive.fsckObjects=true", ...args],
+      "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "-c", "receive.fsckObjects=true",
+      // Concurrent inspections share the mirror; background repacking would race their ref updates.
+      "-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args],
     { cwd: "/", exactEnv: true, env, timeoutMs: 60000 })
     if (result.code !== 0) throw new Error("Trusted Git command failed")
     return result.stdout
@@ -66,11 +69,17 @@ export async function inspectBundle(git: ReturnType<typeof trustedGit>, mirror: 
   contract: (head: string) => Promise<{ scenarios: DeliveryProof["scenarios"]; reserved: DeliveryProof["reserved"]; archiveMatches: boolean } | null>,
 ): Promise<DeliveryProof | null> {
   if (!ref.test(branch) || !trustedMirror(mirror) || !oid.test(record.base) || !oid.test(record.tree)) return null
-  const target = `refs/candidates/${branch}`
+  // Each inspection owns its ref, so parallel steps of one delivery never contend for the same ref lock.
+  const target = `refs/candidates/${randomUUID()}`
   await git("bundle", "verify", "--quiet", bundle)
-  await git("fetch", "--no-tags", "--no-write-fetch-head", "--force", bundle, `refs/heads/${branch}:${target}`)
-  if (!trustedMirror(mirror)) return null
-  const head = (await git("rev-parse", "--verify", `${target}^{commit}`)).trim()
+  let head: string
+  try {
+    await git("fetch", "--no-tags", "--no-write-fetch-head", "--force", bundle, `refs/heads/${branch}:${target}`)
+    if (!trustedMirror(mirror)) return null
+    head = (await git("rev-parse", "--verify", `${target}^{commit}`)).trim()
+  } finally {
+    await git("update-ref", "-d", target).catch(() => {})
+  }
   if (!oid.test(head)) return null
   await git("merge-base", "--is-ancestor", record.base, head)
   if ((await git("rev-parse", `${record.base}:openspec/changes/${record.change}`)).trim() !== record.tree) return null
