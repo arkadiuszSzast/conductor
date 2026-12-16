@@ -6,7 +6,8 @@ export const gitWorktreeRemove: ActionHandler = async (ctx, deps) => {
   const force = Boolean(ctx.inputs.force ?? false)
 
   const list = await deps.process.exec(["git", "worktree", "list", "--porcelain"], { cwd: ctx.workdir })
-  const isWorktree = list.code === 0 && parseWorktreeList(list.output).some(entry => entry.path === path)
+  if (list.code !== 0) return { status: "failed", error: "Cannot list Git worktrees." }
+  const isWorktree = parseWorktreeList(list.output).some(entry => entry.path === path)
   if (!isWorktree) {
     return { status: "succeeded", outputs: { removed: false } }
   }

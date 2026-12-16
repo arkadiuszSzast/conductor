@@ -515,7 +515,7 @@ test(`${transport} checks the decision and excludes old advice during ${interrup
 })
 }
 
-test("repair repeats human approval before push, create, update and merge with fresh evidence", async () => {
+for (const cleanup of ["confirmed", "wrong-head", "not-removed"]) test(`repair repeats human approval before push, create, update and merge with fresh evidence: ${cleanup}`, async () => {
   const { trust, install, signer, snapshot, policy, file, providers, save, workflowDigest } = fixture()
   const caller = key("correct", "correct")
   install(signer.entry, caller.entry)
@@ -524,19 +524,21 @@ test("repair repeats human approval before push, create, update and merge with f
     actionStep("update", "git/push@v1", { with: { branch: "local" } }),
     actionStep("merge", "github/pr-merge@v1", { with: { pr: "{{ steps.open.outputs.number }}" } })]
   const original = Object.values(snapshot.actionBindings)[0]!
-  const bindings = steps.map(step => {
+  const remove = actionStep("remove", "git/worktree-remove@v1", { with: { path: "test" } })
+  const bindings = [...steps, remove].map(step => {
     const name = step.uses.split("@")[0]!
     const inputs = Object.fromEntries(Object.keys(step.with).map(key => [key, { type: "string", presence: "required" } as const]))
     const manifest = { ...original.manifest, name, inputs, run: { kind: "inprocess" as const, handler: name } }
-    return { ...original, stepId: step.id, uses: step.uses, manifest, digest: computeActionDigest(manifest) }
+    return { ...original, jobId: step === remove ? "cleanup" : "work", stepId: step.id, uses: step.uses, manifest, digest: computeActionDigest(manifest) }
   })
   const flow: WorkflowSnapshot = { ...snapshot, workflow: workflow({
     edit: job([commandStep("edit", ["edit"])]),
     review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
     approval: job([humanStep("confirm", { prompt: "Check the revised work.", outcomes: { approved: { kind: "next" } } })], ["review"]),
     work: job(steps, ["approval"]),
+    cleanup: job([remove, { ...commandStep("sync", ["sync"]), cwd: "p" }], ["work"]),
   }, {}),
-    actionBindings: Object.fromEntries(bindings.map(b => [JSON.stringify(["work", b.stepId]), b])) }
+    actionBindings: Object.fromEntries(bindings.map(b => [JSON.stringify([b.jobId, b.stepId]), b])) }
   save({ ...policy, restart: ["edit"], repair: { job: "review", step: "review", outcome: "reject" },
     boundaries: steps.map((step, i) => ({ job: "work", step: step.id, operation: ["push", "create", "push", "merge"][i] })) })
   const db = new Database(":memory:")
@@ -557,8 +559,14 @@ test("repair repeats human approval before push, create, update and merge with f
     let remoteHead: string | null = null
     let pr: number | null = null
     const calls: string[] = []
+    let removed = false
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1, workflow: () => ({ state: "valid", snapshot: flow }),
-      exclusive: (_, work) => work(), inspect: async () => ({ contract, queue: "q", scenarios, reserved: scenarios,
+      inspectMerged: async (_, sha) => {
+        if (!removed || sha !== "d".repeat(40)) return null
+        return { contract, queue: "q", scenarios, reserved: scenarios, clean: true, stopped: true, unpublished: false,
+          isolated: true, remote: "present", head: cleanup === "wrong-head" ? first : sha }
+      },
+      exclusive: (_, work) => work(), inspect: async () => removed ? null : ({ contract, queue: "q", scenarios, reserved: scenarios,
         clean: true, stopped: true, unpublished: remoteHead === null, isolated: true, remote: remoteHead ? "present" : "absent",
         head: pr ? update : head, publication: { reviewedHead: pr ? update : head, archiveMatches: true, remoteHead, base: "main", pr } }),
       publisher: { publish: async request => {
@@ -583,7 +591,11 @@ test("repair repeats human approval before push, create, update and merge with f
         commands.push(command)
         if (command === "edit" && commands.length > 1) head = "c".repeat(40)
         return { code: 0, stdout: "", stderr: "", output: "" }
-      } }, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      } }, actions: { execute: async (binding, ctx) => {
+        if (binding.stepId !== "remove" || ctx.workdir !== "p") throw new Error("Unexpected cleanup")
+        removed = cleanup !== "not-removed"
+        return { ok: true, outputs: { removed } }
+      } },
       sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
         status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
     await engine.reconcile()
@@ -611,7 +623,8 @@ test("repair repeats human approval before push, create, update and merge with f
     expect(calls).toEqual(["push", "create", "push", "merge"])
     expect(new Store(db).getFeature("f")?.pr).toBe(42)
     expect(db.query("SELECT pr FROM feature WHERE id='f'").get()).toEqual({ pr: 42 })
-    expect(store.getFeature("f")?.status).toBe("done")
+    expect(commands.includes("sync")).toBe(cleanup === "confirmed")
+    expect(store.getFeature("f")?.status).toBe(cleanup === "confirmed" ? "done" : cleanup === "wrong-head" ? "paused" : "escalated")
     expect(db.query("SELECT candidate, json_array_length(records) AS n FROM correction_evidence ORDER BY rowid").all())
       .toEqual([first, head, head, update, update].map(candidate => ({ candidate, n: 2 })))
   } finally { db.close() }

@@ -51,6 +51,7 @@ export interface CorrectionEnvironment {
   // The host must hold the execution and publication lock through commit.
   exclusive<T>(feature: string, work: () => Promise<T>): Promise<T>
   inspect(state: FeatureState): Promise<DeliveryProof | null>
+  inspectMerged?(state: FeatureState, mergeCommit: string): Promise<DeliveryProof | null>
 }
 
 interface Attempt {

@@ -152,6 +152,12 @@ describe("git/worktree", () => {
 })
 
 describe("git/worktree-remove", () => {
+  it("does not report absence if Git cannot list worktrees", async () => {
+    const process_ = new FakeProcess()
+    process_.handlers = [() => fail()]
+    expect(await gitWorktreeRemove(ctx({ path: "/candidate" }), deps(process_))).toMatchObject({ status: "failed" })
+    expect(process_.calls).toHaveLength(1)
+  })
   it("removes an existing worktree, argv-only, honouring force", async () => {
     const process_ = new FakeProcess()
     const porcelain = "worktree /repo-worktrees/feat-x\nHEAD abc\nbranch refs/heads/feat/x\n"

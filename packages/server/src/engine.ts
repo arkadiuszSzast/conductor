@@ -536,8 +536,21 @@ export class Engine {
       const { decision, policyDigest } = receipt
       const loaded = corrections.providers.load(corrections.policyPath, snapshot, policyDigest)
       if (!loaded) return stop("authority_unavailable")
-      const proof = await corrections.inspect(current.state)
+      // Only a project command immediately after confirmed removal can use the merged commit.
+      const steps = snapshot.workflow.jobs[job]?.steps ?? []
+      const previous = steps[steps.indexOf(step) - 1]
+      const removed = previous && current.state.jobs[job]?.steps[previous.id]
+      const afterRemoval = previous?.type === "action" && previous.uses === "git/worktree-remove@v1" &&
+        removed?.status === "succeeded" && removed.outputs.removed === "true" && step.type === "command" && step.cwd === current.project
+      const merges = receipt.publication.filter(b => b.operation === "merge").map(b => current.state.jobs[b.job]?.steps[b.step])
+        .filter(s => s?.status === "succeeded")
+      const merge = merges.length === 1 ? merges[0]?.outputs.merged_sha : undefined
+      const proof = afterRemoval
+        ? merge && current.state.pr ? await corrections.inspectMerged?.(current.state, merge) : null
+        : await corrections.inspect(current.state)
       if (!proof) return stop("evidence_missing")
+      if (afterRemoval && (proof.head !== merge ||
+          !proof.stopped || !proof.clean || proof.unpublished !== false)) return stop()
       if (proof?.isolated !== true || proof.queue !== decision.request.queue || proof.contract !== decision.request.contract ||
           scenarioDigest(proof) !== receipt.scenarioDigest) return stop()
       if (current.state.admitted) {
@@ -1345,9 +1358,19 @@ export class Engine {
       const publication = store.deliveryGuard(featureId)?.publication.some(b => b.job === jobId && b.step === stepId)
       const revision = publication ? store.correctionIdentity(featureId)?.revision : undefined
       try {
+        const cleanup = store.deliveryGuard(featureId) && binding.manifest.name === "git/worktree-remove"
+        if (cleanup && (ctx.inputs.path !== store.getFeature(featureId)?.worktree || ctx.inputs.force === true)) {
+          store.markEscalated(featureId, "contract_changed")
+          return
+        }
         const result = publication
           ? await publishCorrected(store, this.deps.corrections!, runId, binding, ctx).catch(() => null)
-          : await this.handoff(featureId, runId, () => actions.execute(binding, ctx, { runLog }))
+          : await this.handoff(featureId, runId, () => actions.execute(binding,
+            cleanup ? { ...ctx, workdir: store.getFeature(featureId)!.projectDir } : ctx, { runLog }))
+        if (cleanup && result?.ok === true && result.outputs.removed !== true) {
+          store.markEscalated(featureId, "evidence_missing")
+          return
+        }
         if (publication && (revision === undefined || store.correctionIdentity(featureId)?.revision !== revision)) return
         if (result?.ok === "repair") {
           const current = store.correctionIdentity(featureId)
