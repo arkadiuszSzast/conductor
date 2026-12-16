@@ -38,7 +38,7 @@ function key(id: string, operation: string, project = "p") {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
   const spki = publicKey.export({ type: "spki", format: "der" }).toString("base64")
   return {
-    entry: { id, principal: "operator", project, operation, spki },
+    entry: { id, principal: ["policy", "launch", "evidence"].includes(operation) ? `${operation}-service` : "operator", project, operation, spki },
     proof(data: unknown) {
       const bytes = Buffer.from(canonical(["conductor/v1", operation, project, id, data]))
       return { keyId: id, signature: sign(null, bytes, privateKey).toString("base64") }
@@ -748,12 +748,12 @@ test -z "\${GH_TOKEN-}"
   const executor = new ProviderClient(trust, realProcessRunner, { path, digest: createHash("sha256").update(code).digest("hex") })
   const provider = { path: join(dir, "not-executed"), digest: "b".repeat(64), timeoutMs: 2000 }
   for (const role of ["decision", "evidence"] as const) {
-    const result = await executor.invoke(role, provider, "fixture")
+    const result = await executor.invoke(role, provider, "fixture", "n")
     expect(result.code).toBe(0)
     expect(result.stdout).toBe("fixture")
   }
   writeFileSync(path, "changed")
-  await expect(executor.invoke("decision", provider, "fixture")).rejects.toThrow("Unverified provider client")
+  await expect(executor.invoke("decision", provider, "fixture", "n")).rejects.toThrow("Unverified provider client")
 })
 
 test("each service checks the role, local program and request before execution", async () => {
@@ -788,6 +788,66 @@ test("each service checks the role, local program and request before execution",
   writeFileSync(policy.evidence.path, "changed")
   await expect(evidence.handle("evidence", policy.evidence.digest, canonical(input))).rejects.toThrow("Unverified")
   expect(executions).toBe(0)
+})
+
+test("signed service outputs bind role, request and nonce and keep consent and evidence signers apart", async () => {
+  const { trust, install, signer, policy, snapshot, save, file } = fixture()
+  const pair = (id: string, operation: string, principal: string) => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+    return { entry: { id, principal, project: "p", operation, spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+      signer: { keyId: id, key: privateKey } }
+  }
+  const decisionKey = pair("decider", "decision", "paperclip")
+  const evidenceKey = pair("observer", "evidence", "qa")
+  install(signer.entry, decisionKey.entry, evidenceKey.entry)
+  const signedPolicy = { ...policy, decision: { ...policy.decision, signer: "decider" }, evidence: { ...policy.evidence, signer: "observer" } }
+  save(signedPolicy)
+  const services = {
+    decision: new ProviderService("decision", signedPolicy.decision, trust, realProcessRunner, decisionKey.signer),
+    evidence: new ProviderService("evidence", signedPolicy.evidence, trust, realProcessRunner, evidenceKey.signer),
+  }
+  let tamper: (stdout: string, nonce: string) => string = stdout => stdout
+  let route: "decision" | "evidence" | null = null
+  const providers = new CorrectionProviders(trust, { invoke: async (role, provider, stdin, nonce) => {
+    const result = await services[route ?? role].handle(route ?? role, provider.digest, stdin, nonce)
+    return { ...result, stdout: tamper(result.stdout, nonce) }
+  } }, [], true)
+  expect(new CorrectionProviders(trust, fixtureExecutor, [], true).load(file, snapshot)?.digest).toBeDefined()
+  save(policy)
+  expect(new CorrectionProviders(trust, fixtureExecutor, [], true).load(file, snapshot)).toBeNull()
+  save(signedPolicy)
+  const loaded = providers.load(file, snapshot)!.policy
+  const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
+  const request = { version: 1 as const, project: "p", feature: "f", queue: "q", contract: "c".repeat(64), scenarios, reference: "ok", revision: 1 }
+  const decision = await providers.resolve(loaded, request, true)
+  expect(decision?.value).toBe("approved")
+  const input = { version: 1 as const, runId: "fresh", candidate: "a".repeat(40), decision: decision!, scenarios }
+  expect(await providers.verify(loaded, input)).toHaveLength(1)
+  let captured = ""
+  tamper = stdout => (captured = stdout)
+  await providers.resolve(loaded, request, true)
+  const forged = (change: (signed: any) => void) => (stdout: string) => {
+    const signed = JSON.parse(stdout)
+    change(signed)
+    return JSON.stringify(signed)
+  }
+  for (const attack of [
+    () => JSON.parse(captured).document.output,
+    () => captured,
+    forged(s => { s.document.output = s.document.output.replace("owner", "intruder") }),
+    forged(s => { s.proof.keyId = "observer" }),
+  ]) {
+    tamper = attack
+    expect(await providers.resolve(loaded, request, true)).toBeNull()
+  }
+  tamper = stdout => stdout
+  route = "evidence"
+  expect(await providers.resolve(loaded, request, true)).toBeNull()
+  route = null
+  install(signer.entry, decisionKey.entry, { ...evidenceKey.entry, principal: "paperclip" })
+  expect(await providers.resolve(loaded, request, true)).toBeNull()
+  install(signer.entry, decisionKey.entry, evidenceKey.entry)
+  expect(await providers.verify(loaded, input)).toHaveLength(1)
 })
 
 function processFixture() {

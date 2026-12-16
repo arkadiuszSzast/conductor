@@ -369,3 +369,5 @@ export type {
   RetryBudget,
   RetryEpisodeState,
 } from "@conductor/core"
+export { deliveryHost, validDeliveryHostConfig } from "./delivery-host.ts"
+export type { DeliveryHostConfig } from "./delivery-host.ts"

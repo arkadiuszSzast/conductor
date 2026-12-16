@@ -1,33 +1,47 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID, sign, type KeyObject } from "node:crypto"
 import { dirname } from "node:path"
 import { buildActionRegistry, resolveAction } from "@conductor/core"
 import type { ProcessExecResult, ProcessRunner } from "./ports.ts"
-import { canonical, contentDigest, CorrectionTrust } from "./correction-trust.ts"
+import { canonical, contentDigest, CorrectionTrust, type Signature } from "./correction-trust.ts"
 import type { WorkflowSnapshot } from "./workflow-registry.ts"
 
-interface Provider { path: string; digest: string; timeoutMs: number }
+interface Provider { path: string; digest: string; timeoutMs: number; signer?: string }
 type Role = "decision" | "evidence"
 
 export interface ProviderExecutor {
-  invoke(role: Role, provider: Readonly<Provider>, stdin: string): Promise<ProcessExecResult>
+  invoke(role: Role, provider: Readonly<Provider>, stdin: string, nonce: string): Promise<ProcessExecResult>
 }
+
+// The service signs the program output with a key the daemon cannot read.
+export interface ServiceSigner { keyId: string; key: KeyObject }
+interface SignedOutput { version: 1; role: Role; project: string; requestDigest: string; nonce: string; output: string }
+
+const projectOf = (role: Role, input: any): string => role === "decision" ? input.project : input.decision.request.project
 
 // Run in a single-role service, never in the daemon. Only the service selects the program.
 export class ProviderService {
   constructor(private readonly role: Role, private readonly installed: Readonly<Provider>,
-    private readonly trust: CorrectionTrust, private readonly process: ProcessRunner) {}
+    private readonly trust: CorrectionTrust, private readonly process: ProcessRunner,
+    private readonly signer?: ServiceSigner) {}
 
-  async handle(role: string, digest: string, stdin: string): Promise<ProcessExecResult> {
+  async handle(role: string, digest: string, stdin: string, nonce = ""): Promise<ProcessExecResult> {
     const installed = this.installed
     if (role !== this.role || digest !== installed.digest || Buffer.byteLength(stdin) > 1024 * 1024 ||
+        (this.signer !== undefined && !/^[0-9a-f-]{36}$/.test(nonce)) ||
         !Number.isSafeInteger(installed.timeoutMs) || installed.timeoutMs < 1 || installed.timeoutMs > 300000 ||
         hash(this.trust.read(installed.path)) !== digest) throw new Error("Unverified provider request")
     const input = JSON.parse(stdin)
     if (canonical(input) !== stdin || !(this.role === "decision" ? validDecisionRequest(input) : validEvidenceRequest(input))) {
       throw new Error("Invalid provider request")
     }
-    return this.process.exec([installed.path], { cwd: dirname(installed.path), exactEnv: true,
+    const result = await this.process.exec([installed.path], { cwd: dirname(installed.path), exactEnv: true,
       env: { LANG: "C" }, stdin, timeoutMs: installed.timeoutMs })
+    if (!this.signer || result.code !== 0) return result
+    const document: SignedOutput = { version: 1, role: this.role, project: projectOf(this.role, input),
+      requestDigest: hash(Buffer.from(stdin)), nonce, output: result.stdout }
+    const message = canonical(["conductor/v1", this.role, document.project, this.signer.keyId, document])
+    const proof = { keyId: this.signer.keyId, signature: sign(null, Buffer.from(message), this.signer.key).toString("base64") }
+    return { ...result, stdout: canonical({ document, proof }), output: "" }
   }
 }
 
@@ -37,10 +51,10 @@ export class ProviderClient implements ProviderExecutor {
   constructor(private readonly trust: CorrectionTrust, private readonly process: ProcessRunner,
     private readonly client: { path: string; digest: string }) {}
 
-  async invoke(role: Role, provider: Readonly<Provider>, stdin: string) {
+  async invoke(role: Role, provider: Readonly<Provider>, stdin: string, nonce: string) {
     const { path, digest } = this.client
     if (path === provider.path || hash(this.trust.read(path)) !== digest) throw new Error("Unverified provider client")
-    return this.process.exec([path, role, provider.digest], { cwd: dirname(path), exactEnv: true,
+    return this.process.exec([path, role, provider.digest, nonce], { cwd: dirname(path), exactEnv: true,
       env: { LANG: "C" }, stdin, timeoutMs: provider.timeoutMs })
   }
 }
@@ -141,10 +155,11 @@ function covered(policy: Policy, snapshot: WorkflowSnapshot): boolean {
 
 export class CorrectionProviders {
   constructor(private readonly trust: CorrectionTrust, private readonly executor: ProviderExecutor,
-    private readonly excluded: readonly string[]) {}
+    private readonly excluded: readonly string[], private readonly signed = false) {}
 
   private checkProvider(provider: Provider) {
     if (!Number.isSafeInteger(provider.timeoutMs) || provider.timeoutMs < 1 || provider.timeoutMs > 300000 ||
+        (this.signed && (typeof provider.signer !== "string" || !provider.signer.trim())) ||
         hash(this.trust.read(provider.path, this.excluded)) !== provider.digest) throw new Error("Unverified provider")
   }
 
@@ -175,10 +190,17 @@ export class CorrectionProviders {
     this.checkProvider(provider)
     const stdin = canonical(request)
     if (Buffer.byteLength(stdin) > 1024 * 1024) return null
-    const result = await this.executor.invoke(role, provider, stdin)
+    const nonce = randomUUID()
+    const result = await this.executor.invoke(role, provider, stdin, nonce)
     // A clipped response can end in valid JSON. Refuse the capture limit itself.
     if (result.code !== 0 || Buffer.byteLength(result.stdout) >= 256 * 1024 || result.stdout.includes("\ufffd")) return null
-    return JSON.parse(result.stdout)
+    if (provider.signer === undefined) return JSON.parse(result.stdout)
+    const { document, proof } = JSON.parse(result.stdout) as { document: SignedOutput; proof: Signature }
+    if (!exact(document, "nonce output project requestDigest role version") || document.version !== 1 || document.role !== role ||
+        document.nonce !== nonce || document.requestDigest !== hash(Buffer.from(stdin)) ||
+        document.project !== projectOf(role, request) || typeof document.output !== "string" || proof?.keyId !== provider.signer ||
+        !this.trust.verifyDocument(role, document.project, document, proof)) return null
+    return JSON.parse(document.output)
   }
 
   async resolve(policy: Policy, request: DecisionRequest, reserved: boolean): Promise<Decision | null> {

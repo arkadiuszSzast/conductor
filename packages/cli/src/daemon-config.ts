@@ -14,7 +14,7 @@
 
 import { isAbsolute } from "node:path"
 import { parseYamlObject, stringifyYamlObject } from "@conductor/core"
-import { DEFAULT_CHANGE_QUEUE_INTERVAL_MS } from "@conductor/server"
+import { DEFAULT_CHANGE_QUEUE_INTERVAL_MS, validDeliveryHostConfig, type DeliveryHostConfig } from "@conductor/server"
 import type { ApiAuth, ApiConfig, DaemonConfig } from "@conductor/server"
 import type { EngineOptions } from "@conductor/server"
 import { UsageError } from "./errors.ts"
@@ -50,6 +50,7 @@ const TOP_LEVEL_FIELDS = new Set([
   "plugins",
   "runners",
   "notifications",
+  "delivery",
 ])
 
 const ENGINE_FIELDS = new Set(["runTtlMs", "idleSilenceNudgeMs", "busySilenceNudgeMs", "nudgeIdleCycles", "maxNudges", "reportSettleMs", "healing"])
@@ -244,9 +245,14 @@ export function assembleDaemonConfig(raw: unknown): DaemonFileConfig {
   const notifications = raw["notifications"] === undefined ? undefined : parseNotifications(raw["notifications"])
   const runners = raw["runners"] === undefined ? undefined : parseRunners(raw["runners"])
   if (runners && apiAuth.mode !== "bearer") throw new UsageError('"runners" requires "auth.mode: bearer"')
+  const delivery = raw["delivery"]
+  if (delivery !== undefined && (!validDeliveryHostConfig(delivery) || apiAuth.mode !== "bearer")) {
+    throw new UsageError('"delivery" requires "auth.mode: bearer", absolute paths, SHA-256 client digests and four distinct signers')
+  }
   return {
     daemon: {
       ...(runners ? { runners } : {}),
+      ...(delivery !== undefined ? { delivery: delivery as DeliveryHostConfig } : {}),
       databasePath,
       projects: projects as string[],
       heartbeatIntervalMs,

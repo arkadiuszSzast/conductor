@@ -105,6 +105,8 @@ export const DEFAULT_CHANGE_QUEUE_INTERVAL_MS = 60_000
 
 export interface DaemonConfig {
   readonly runners?: import("./acp/config.ts").RunnersConfig
+  /** Protected delivery host. Absent → protection stays unavailable and enrolled projects refuse work. */
+  readonly delivery?: import("./delivery-host.ts").DeliveryHostConfig
   /** Explicit SQLite database path. Never inferred from a home directory. */
   readonly databasePath: string
   /** Create the database's parent directory if missing. */
@@ -154,7 +156,7 @@ export interface Reconciler {
 }
 
 export interface DaemonDeps {
-  readonly deliveryHost?: (registry: WorkflowRegistry) => import("./correction.ts").CorrectionEnvironment
+  readonly deliveryHost?: (registry: WorkflowRegistry, store: Store) => import("./correction.ts").CorrectionEnvironment
   /** Session runner. Absent → the daemon starts and reports the runner unavailable. */
   readonly sessions?: SessionClient
   readonly sessionFactory?: (store: Store, clock: Clock, observe: (operationId: string) => void) => {
@@ -401,7 +403,7 @@ export class Daemon {
     const processRunner = this.deps.process ?? realProcessRunner
     const engineLogger = { log: (text: string) => this.log("info", text, { component: "engine" }) }
     const actionHost = new ActionHost(bundledHandlers, { process: processRunner, log: engineLogger })
-    this.deliveryEnvironment = this.deps.deliveryHost?.(this.registryInstance)
+    this.deliveryEnvironment = this.deps.deliveryHost?.(this.registryInstance, this.storeInstance)
     this.engineInstance = new Engine(
       {
         store: this.storeInstance,

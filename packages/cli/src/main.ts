@@ -15,6 +15,8 @@ import { dirname, resolve } from "node:path"
 import { spawnSync } from "node:child_process"
 import {
   Daemon,
+  deliveryHost,
+  realProcessRunner,
   composeManagedRunners,
   composeOpencodeRunners,
   createReportingReadiness,
@@ -116,6 +118,7 @@ function startDaemon(input: DaemonStartInput): DaemonProcessHandle {
       ? { opencodeFactory: (store, clock) => composeOpencodeRunners(input.daemon.runners!, store, clock, () => `http://${reportingHost}:${input.api.bind.port}`, process.env) }
       : {}),
     sessions,
+    ...(input.daemon.delivery ? { deliveryHost: deliveryHost(input.daemon.delivery, realProcessRunner) } : {}),
     runnerAvailability: () => runners.list().length > 0,
     logger,
   })
