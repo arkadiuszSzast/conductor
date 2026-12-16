@@ -1042,6 +1042,17 @@ export class Store implements RunnerSafetyStore {
       publication: JSON.parse(row.boundaries) as VerifiedCorrection["publication"], generation: row.generation, queue: row.entry_id }
   }
 
+  bindCheckout(id: string, runId: string, worktree: string, branch: string): boolean {
+    return this.db.transaction(() => {
+      const state = this.getFeature(id)
+      const run = this.getRunById(runId)
+      if (!state?.admitted || state.status !== "running" || state.worktree !== null || state.branch !== null ||
+          run?.featureId !== id || run.status !== "running" || run.stepType !== "action" ||
+          state.jobs[run.jobId]?.currentStep !== run.stepId || !this.admission(id)) return false
+      return !!this.db.query("UPDATE feature SET state=? WHERE id=? RETURNING id").get(JSON.stringify({ ...state, worktree, branch }), id)
+    }).immediate()
+  }
+
   deliveryGuard(id: string) {
     const correction = this.clarification(id)
     const start = this.admission(id)

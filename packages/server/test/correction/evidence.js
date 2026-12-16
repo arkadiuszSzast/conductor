@@ -8,6 +8,7 @@ const results = scenarios.map(scenario => {
 })
 if (decision.request.reference === "missing-behavior") results[0].outcome = "fail"
 if (decision.request.reference === `fail-${candidate}`) results[0].outcome = "fail"
+if (decision.request.reference === "incomplete") results.pop()
 if (decision.request.reference === "repair-once" && candidate === "a".repeat(40)) results[0].outcome = "fail"
 switch (runId) {
   case "timeout": await Bun.sleep(2000); break

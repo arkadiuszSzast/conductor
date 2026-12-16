@@ -385,6 +385,7 @@ export class Engine {
       return
     }
     if (event.kind === "feature.start" && state.admitted) return
+    if (event.kind === "human.resumed" && state.admitted) return this.resume(featureId)
     if (event.kind === "human.resumed" && store.deliveryGuard(featureId) &&
         (state.status !== "paused" || Object.values(state.jobs).some(job => job.status === "failed") ||
          !Object.values(state.jobs).some(job => job.status === "running" && job.currentStep !== null))) return
@@ -1391,6 +1392,34 @@ export class Engine {
           return
         }
         const outputs = stringifyOutputs(result.outputs)
+        const state = store.getFeature(featureId)
+        if (state?.admitted && binding.manifest.name === "git/worktree") {
+          const env = this.deps.corrections
+          const authority = env?.admissionAuthority
+          const branch = typeof ctx.inputs.branch === "string" ? ctx.inputs.branch : null
+          const worktree = outputs.path
+          if (!env || !authority || !branch || !worktree || !isAbsolute(worktree) || worktree !== ctx.inputs.dir ||
+              state.worktree !== null || state.branch !== null || binding.manifest.run.kind !== "inprocess" ||
+              binding.manifest.run.handler !== "git/worktree") {
+            store.markEscalated(featureId, "contract_changed")
+            return
+          }
+          const bound = await authority.exclusive(state.projectDir, async () => {
+            const snapshot = this.deps.workflows(state.projectDir)
+            const proof = await env.inspect({ ...state, worktree, branch })
+            const receipt = store.deliveryGuard(featureId)
+            const failure = snapshot ? await admissionFailure(store, env, authority, featureId, snapshot) : "authority_unavailable"
+            if (failure || !receipt || !proof || proof.head !== store.admission(featureId)?.signed.record.base ||
+                proof.isolated !== true || proof.clean !== true || proof.remote !== "absent" ||
+                proof.unpublished !== true || proof.queue !== receipt.decision.request.queue ||
+                proof.contract !== receipt.decision.request.contract || scenarioDigest(proof) !== receipt.scenarioDigest) {
+              store.markEscalated(featureId, failure ?? (proof ? "contract_changed" : "evidence_missing"))
+              return false
+            }
+            return store.bindCheckout(featureId, runId, worktree, branch)
+          }).catch(() => false)
+          if (!bound) { store.markEscalated(featureId, "dispatch_uncertain"); return }
+        }
         await this.concludeAndDispatch(
           featureId, runId, "succeeded", { outputs },
           { kind: "step.completed", jobId, stepId, outcome: DEFAULT_OUTCOME, outputs },
@@ -2454,19 +2483,32 @@ export class Engine {
     const { store, corrections } = this.deps
     const state = store.getFeature(featureId)
     if (state?.admitted) {
+      if (state.status !== "paused") return
+      const revision = store.correctionIdentity(featureId)?.revision
       const authority = corrections?.admissionAuthority
       if (!authority || !corrections) { store.markEscalated(featureId, "authority_unavailable"); return }
-      const allowed = await authority.exclusive(state.projectDir, async () => {
+      if (store.hasBlockingRunnerFence(featureId)) throw new Error("Uncertain execution requires cleanup-aware recover, not resume")
+      const plan = await authority.exclusive(state.projectDir, async () => {
         const snapshot = this.deps.workflows(state.projectDir)
         const failure = snapshot ? await admissionFailure(store, corrections, authority, featureId, snapshot) : "authority_unavailable"
-        if (failure) { store.markEscalated(featureId, failure); return false }
+        if (store.correctionIdentity(featureId)?.revision !== revision || store.hasBlockingRunnerFence(featureId)) return
+        if (!snapshot || failure) { store.markEscalated(featureId, failure ?? "authority_unavailable"); return }
+        const event = { kind: "human.resumed" } as const
         if (store.admission(featureId)?.dispatch === "pending") {
-          if (store.getFeature(featureId)?.status === "paused") store.applyTransition(featureId, { kind: "human.resumed" }, { decisions: [], patch: { status: "running" } })
-          return false
+          store.applyTransition(featureId, event, { decisions: [], patch: { status: "running" } })
+          return
         }
-        return store.admission(featureId)?.dispatch === "handled"
+        const jobs = Object.values(state.jobs)
+        if (store.admission(featureId)?.dispatch !== "handled" || jobs.some(job => job.status === "failed") ||
+            !jobs.some(job => job.status === "running" && job.currentStep !== null)) return
+        const transition = interpret(snapshot.workflow, state, event)
+        store.applyTransition(featureId, event, transition)
+        return { snapshot, decisions: transition.decisions }
+      }).catch(() => {
+        if (store.correctionIdentity(featureId)?.revision === revision) store.markEscalated(featureId, "authority_unavailable")
       })
-      if (!allowed) return
+      if (plan) await this.dispatchDecisions(featureId, plan.snapshot, plan.decisions)
+      return
     }
     if (this.deps.store.hasBlockingRunnerFence(featureId)) throw new Error("Uncertain execution requires cleanup-aware recover, not resume")
     await this.dispatch(featureId, { kind: "human.resumed" })

@@ -7,6 +7,7 @@ import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.t
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
+import { gitWorktree } from "./src/actions/git-worktree.ts"
 import { admitQueued, recoverClaim, type AdmissionAuthority, type Admission } from "./src/admission.ts"
 import { correctionLock } from "./src/correction-lock.ts"
 import { gitInspection } from "./src/correction-inspection.ts"
@@ -269,7 +270,7 @@ test("signed admission commits the exact queue link once and rolls back an inter
   } finally { peer.close(); db.close() }
 })
 
-for (const interruption of ["withdrawn", "unavailable", "lost response"] as const) {
+for (const interruption of ["withdrawn", "unavailable", "lost response", "resume outage"] as const) {
   test(`admitted session: ${interruption} prevents replay`, async () => {
     const { dir: project, trust, install, snapshot, policy, file, providers, save, step } = fixture()
     const admin = key("policy", "policy", project)
@@ -316,6 +317,16 @@ for (const interruption of ["withdrawn", "unavailable", "lost response"] as cons
         sessions: { createSession: async () => { sessions++; return { id: "new" } },
           prompt: async input => { prompts.push(input.text); throw new Error("lost response") },
           status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
+      if (interruption === "resume outage") {
+        await engine.pause("f")
+        authority.exclusive = async () => { throw new Error("offline") }
+        await engine.resume("f")
+        await engine.reconcile()
+        expect(store.getEscalation("f")).toBe("authority_unavailable")
+        expect(sessions).toBe(0)
+        expect(store.listRuns("f")).toEqual([])
+        return
+      }
       await engine.reconcile()
       await engine.reconcile()
       expect(sessions).toBe(1)
@@ -755,16 +766,28 @@ async function localPublication(dir: string) {
   return { git, worktree, head, offline, target, destination, pushes: () => pushes }
 }
 
-for (const loseReply of [false, true]) test(`admitted delivery repairs before offline push (lost reply: ${loseReply})`, async () => {
+for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) test(`admitted delivery before offline push: ${mode}`, async () => {
+  const loseReply = mode === "lost"
   const { dir, trust, install, snapshot, policy, file, providers, save, step } = fixture()
   const local = await localPublication(dir)
-  const { git, worktree, head, offline, target, destination } = local
+  const { git, head, offline, target, destination } = local
+  const worktree = join(dir, "candidate")
+  await git("init", "-q", "-b", "main", dir)
+  await git("fetch", local.worktree, "refs/heads/local:refs/heads/seed")
   const admin = key("policy", "policy", dir)
   const issuer = key("admit", "admit", dir)
   const caller = key("correct", "correct", dir)
   install(admin.entry, issuer.entry, caller.entry)
-  const flow = { ...snapshot, projectDir: dir, workflow: workflow({
-    edit: job([commandStep("edit", ["edit"])]),
+  const checkout = actionStep("checkout", "git/worktree@v1", { with: { branch: "local", base: "seed", dir: worktree } })
+  const manifest: ActionManifest = { name: "git/worktree", version: "1.0.0", capabilities: [], outputs: {},
+    inputs: { branch: { type: "string", presence: "required" }, base: { type: "string", presence: "required" }, dir: { type: "string", presence: "required" } },
+    run: { kind: "inprocess", handler: "git/worktree" } }
+  const bindings = { ...snapshot.actionBindings }
+  bindings[JSON.stringify(["prepare", "checkout"])] = { ...Object.values(snapshot.actionBindings)[0]!,
+    jobId: "prepare", stepId: "checkout", uses: checkout.uses, manifest, digest: computeActionDigest(manifest) }
+  const flow = { ...snapshot, projectDir: dir, actionBindings: bindings, workflow: workflow({
+    prepare: job([checkout]),
+    edit: job([commandStep("edit", ["edit"])], ["prepare"]),
     review: job([commandStep("review", ["review"], { outcomes: { done: { kind: "next" }, reject: rerunJobs(["edit"], 1) } })], ["edit"]),
     approval: job([humanStep("confirm", { prompt: "Check the revision.", outcomes: { approved: { kind: "next" } } })], ["review"]),
     work: job([step], ["approval"]),
@@ -780,28 +803,31 @@ for (const loseReply of [false, true]) test(`admitted delivery repairs before of
     expect(store.claimEntry(queue, "one")).toBe(true)
     const scenarios = [{ path: "spec.md", requirement: "display", scenario: "active" }]
     const contract = "c".repeat(64)
-    const request = { version: 1 as const, project: dir, feature: "f", queue, revision: 1, contract, scenarios, reference: `fail-${head}` }
+    const request = { version: 1 as const, project: dir, feature: "f", queue, revision: 1, contract, scenarios,
+      reference: mode === "missing" ? "incomplete" : `fail-${head}` }
+    let approved = true
     const authority: AdmissionAuthority = {
-      exclusive: correctionLock(dir), revokeClaim: async () => false, dispatchLost: async () => false, current: async () => true,
+      exclusive: correctionLock(dir), revokeClaim: async () => false, dispatchLost: async () => false, current: async () => approved,
       async issue(target) {
-        const record: Admission = { target, authorization: "unique", expiresAt: 100, base: head, tree: await git("-C", worktree, "rev-parse", "HEAD^{tree}"),
+        const record: Admission = { target, authorization: "unique", expiresAt: 100, base: mode === "wrong-base" ? "b".repeat(40) : head, tree: await git("-C", local.worktree, "rev-parse", "HEAD^{tree}"),
           title: "Approved", prompt: "Keep the separate row.", reserved: scenarios, scope: { reference: "scope", revision: 1 },
           delivery: { owner: "owner", value: null, request } }
         return { record, proof: issuer.proof(record) }
       },
     }
+    const inspect = gitInspection({ id: "f", projectDir: dir, branch: "local", worktree, repository: target.repository }, realProcessRunner, offline,
+        async (reviewedHead, remoteHead) => ({ contract, queue, scenarios, reserved: scenarios, stopped: true, isolated: true,
+          unpublished: remoteHead === null, publication: { reviewedHead, remoteHead, archiveMatches: true, base: "main", pr: null } }))
     const env: CorrectionEnvironment = { trust, providers, policyPath: file, admissionAuthority: authority, now: () => 1,
       workflow: () => ({ state: "valid", snapshot: flow }), exclusive: correctionLock(dir),
-      inspect: gitInspection({ id: "f", projectDir: dir, branch: "local", worktree, repository: target.repository }, realProcessRunner, offline,
-        async (reviewedHead, remoteHead) => ({ contract, queue, scenarios, reserved: scenarios, stopped: true, isolated: true,
-          unpublished: remoteHead === null, publication: { reviewedHead, remoteHead, archiveMatches: true, base: "main", pr: null } })),
+      inspect: async state => state.worktree ? inspect(state) : { contract, queue, scenarios, reserved: scenarios, head,
+        clean: true, isolated: true, stopped: true, remote: "absent", unpublished: true },
       publisher: { publish: async input => {
         const result = await publishFromMirror(offline, target, input)
         if (loseReply) throw new Error("lost reply")
         return result
       } } }
     expect(await admitQueued(store, env, authority, dir, queue, "local", "one")).not.toBeNull()
-    db.run(`UPDATE feature SET state=json_set(state,'$.worktree',?,'$.branch','local') WHERE id='f'`, [worktree])
     const commands: string[] = []
     const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now }, log: { log: () => {} },
       process: { ...realProcessRunner, shell: async command => {
@@ -812,15 +838,36 @@ for (const loseReply of [false, true]) test(`admitted delivery repairs before of
           await git("-C", target.directory, "fetch", worktree, "refs/heads/local:refs/heads/local")
         }
         return { code: 0, stdout: "", stderr: "", output: "" }
-      } }, actions: { execute: async () => { throw new Error("Unexpected ordinary action") } },
+      } }, actions: { execute: async (binding, ctx) => {
+        if (binding.manifest.name !== "git/worktree") throw new Error("Unexpected ordinary action")
+        const result = await gitWorktree(ctx, { process: offline, log: { log: () => {} }, now: Date.now, sleep: async () => {}, runLog: () => {} })
+        if (result.status !== "succeeded") throw new Error("Checkout failed")
+        return { ok: true, outputs: result.outputs ?? {} }
+      } },
       sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
         status: async () => "missing", abort: async () => {}, note: async () => {}, sessionExists: async () => false } })
+    let pause: Promise<void> | undefined
+    const unsubscribe = store.onChange(() => {
+      if (loseReply && store.getFeature("f")?.jobs.prepare?.status === "succeeded") {
+        unsubscribe()
+        pause = engine.pause("f")
+      }
+    })
+    await engine.reconcile()
+    await engine.settleActions()
+    unsubscribe()
+    await pause
+    if (mode === "wrong-base") {
+      expect(store.getEscalation("f")).toBe("contract_changed")
+      expect(store.getFeature("f")?.worktree).toBeNull()
+      expect(commands).toEqual([])
+      expect(local.pushes()).toBe(0)
+      return
+    }
+    expect(store.getFeature("f")).toMatchObject({ worktree, branch: "local" })
+    expect(store.getEscalation("f")).toBeNull()
     if (loseReply) {
-      // Stop after the durable start transition and before the first command.
-      const start = interpret(flow.workflow, store.getFeature("f")!, { kind: "feature.start" })
-      expect(store.claimDispatch("f", "worker", "one", start)).toBe(true)
-      expect(store.settleDispatch("f", "worker", false)).toBe(true)
-      await engine.pause("f")
+      expect(commands).toEqual([])
       const clarify = (requestId: string, extra = false) => {
         const decision = { ...request, revision: 2, scenarios: extra ? [...scenarios, { ...scenarios[0]!, scenario: "new" }] : scenarios }
         const payload = { revision: store.correctionIdentity("f")!.revision, head, decision }
@@ -834,10 +881,18 @@ for (const loseReply of [false, true]) test(`admitted delivery repairs before of
       await engine.pause("f")
       expect(await clarify("twice")).not.toBe("accepted")
       await engine.resume("f")
-    } else await engine.reconcile()
+    }
     expect(store.getFeature("f")?.status).toBe("waiting_human")
+    approved = mode !== "withdrawn"
     await engine.approve("f", "First review")
     await engine.settleActions()
+    if (mode === "missing" || mode === "withdrawn") {
+      await engine.reconcile()
+      expect(store.getEscalation("f")).toBe(approved ? "evidence_missing" : "approval_withdrawn")
+      expect(commands).toEqual(["edit", "review"])
+      expect(local.pushes()).toBe(0)
+      return
+    }
     expect(store.getFeature("f")?.status).toBe("waiting_human")
     expect(store.getFeature("f")?.jobs.approval?.steps.confirm?.outputs.notes).toBeUndefined()
     expect(local.pushes()).toBe(0)
