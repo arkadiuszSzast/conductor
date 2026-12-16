@@ -162,7 +162,7 @@ const REPORT_SETTLE_POLL_MS = 1_000
 
 export type StartFeatureResult =
   | { readonly ok: true; readonly feature: FeatureState }
-  | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow"; readonly message: string }
+  | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow" | "protected_queue_required" | "project_identity_unknown"; readonly message: string }
   | {
       readonly ok: false
       readonly code: "invalid_input"
@@ -317,7 +317,7 @@ export class Engine {
         diagnostics: resolved.diagnostics,
       }
     }
-    const feature = this.deps.store.createFeature({
+    const feature = this.deps.store.startOrdinary({
       title: input.title,
       slug: slugify(input.title),
       projectDir,
@@ -327,7 +327,9 @@ export class Engine {
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.pr !== undefined ? { pr: input.pr } : {}),
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-    })
+    }, snapshot.projectDir)
+    if (feature === "protected") return { ok: false, code: "protected_queue_required", message: "Use the project queue to start an approved change." }
+    if (feature === "unknown") return { ok: false, code: "project_identity_unknown", message: "Cannot establish the project identity." }
     // Interpret feature.start against the SAME snapshot already validated
     // and persisted above — never re-resolve via `this.deps.workflows()`
     // here. A `conductor.yaml` reload racing this call must not let the

@@ -208,6 +208,14 @@ function target(partial: Partial<StartTarget> = {}): StartTarget {
 }
 
 describe("resolveTarget", () => {
+  it("directs protected projects to the queue instead of accepting inputs", () => {
+    const state: WorkflowState = { ok: true, workflow: workflow({ protectedStart: true }) }
+    const selected = resolveTarget(target(), loaded(state))
+    expect(selected?.submittable).toBe(false)
+    expect(selected?.unavailableReason).toContain("project queue")
+    expect(selected?.inputs).toEqual({})
+  })
+
   it("returns null with no target selected", () => {
     expect(resolveTarget(null, null)).toBeNull()
   })

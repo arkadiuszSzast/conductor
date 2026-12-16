@@ -239,6 +239,11 @@ export class ChangeQueueScheduler {
       return { kind: "skipped" }
     }
 
+    const protection = store.startProtection(projectDir)
+    if (protection !== "ordinary") {
+      const reason = protection === "unknown" ? "project_identity_unknown" : "authority_unavailable"
+      return { kind: "failed", failure: this.fail(projectDir, record, token, reason) }
+    }
     let result: StartFeatureResult
     try {
       const proposal = await sources.readProposal(projectDir, record.change)

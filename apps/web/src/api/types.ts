@@ -176,6 +176,7 @@ export type InputDef =
   | { readonly type: InputType; readonly presence: "optional"; readonly default: string | number | boolean }
 
 export interface WorkflowProjection {
+  readonly protectedStart?: boolean
   readonly name: string
   readonly stale: boolean
   readonly jobs: Readonly<

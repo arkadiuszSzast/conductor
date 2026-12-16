@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { openMigratedDatabase, type DatabaseConnection } from "./src/database.ts"
@@ -168,6 +168,51 @@ async function escalate(change: string): Promise<void> {
 }
 
 describe("ChangeQueueScheduler", () => {
+  it("keeps protected starts closed across aliases and a database restart", async () => {
+    const alias = join(directory, "alias")
+    symlinkSync(project, alias)
+    expect(registry.register(alias).ok).toBe(true)
+    expect(store.enrollProject(alias)).toBe(true)
+    connection.close()
+    connection = openMigratedDatabase({ path: join(directory, "state.db") })
+    store = new Store(connection.db, clock)
+    engine = makeEngine()
+    const request = { title: "A", inputs: { change_slug: "a" } }
+    for (const dir of [project, alias]) {
+      expect(await engine.startFeature(dir, request)).toMatchObject({ ok: false, code: "protected_queue_required" })
+    }
+    rmSync(alias)
+    expect(await engine.startFeature(alias, request)).toMatchObject({ ok: false, code: "project_identity_unknown" })
+    expect(features()).toHaveLength(0)
+    expect(sessions.prompts).toHaveLength(0)
+  })
+
+  it("rejects enrollment during a claim or active work", async () => {
+    writeChange("a")
+    store.addEntry(project, "a")
+    const id = entryOf("a").id
+    expect(store.claimEntry(id, "first")).toBe(true)
+    expect(store.enrollProject(project)).toBe(false)
+    store.releaseClaim(id, "first")
+    await makeScheduler().tick()
+    expect(entryOf("a").status).toBe("running")
+    expect(store.enrollProject(project)).toBe(false)
+  })
+
+  it("parks a protected start once when the authority is unavailable", async () => {
+    writeChange("a")
+    store.addEntry(project, "a")
+    expect(store.enrollProject(project)).toBe(true)
+    const scheduler = makeScheduler()
+    await scheduler.tick()
+    expect(entryOf("a").status).toBe("invalid")
+    expect(entryOf("a").reason).toContain("authority_unavailable")
+    expect((await scheduler.tick()).projects[0]!.started).toEqual([])
+    expect(entryOf("a").status).toBe("invalid")
+    expect(features()).toHaveLength(0)
+    expect(sessions.prompts).toHaveLength(0)
+  })
+
   it("starts the next change without a human once its dependency has merged", async () => {
     writeChange("a")
     writeChange("b", ["a"])

@@ -1,6 +1,6 @@
 ## 1. Admission
 
-- [ ] 1.1 [server][db] Persist enrollment and enforce project identity across aliases and restarts.
+- [x] 1.1 [server][db] Persist enrollment and enforce project identity across aliases and restarts.
 - [ ] 1.2 [server] Authenticate the exact start and refuse direct starts for enrolled projects.
 - [ ] 1.3 [db] Save the admission, feature, queue link and pending dispatch in one transaction.
 - [ ] 1.4 [server] Fence uncommitted claims and escalate uncertain dispatch without replay.

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { realpathSync, statSync } from "node:fs"
 import type { AcceptedReview } from "./review.ts"
 import type { Decision as OwnerDecision } from "./correction-provider.ts"
 import { planCorrection, type WorkflowDef } from "@conductor/core"
@@ -934,6 +935,60 @@ export class Store implements RunnerSafetyStore {
     }
   }
 
+  private directoryIdentity(path: string) {
+    try {
+      const dir = realpathSync(path)
+      const stat = statSync(dir, { bigint: true })
+      return stat.isDirectory() ? { dir, key: `${stat.dev}:${stat.ino}` } : null
+    } catch {
+      return null
+    }
+  }
+
+  // Host only. Enrollment and ordinary starts take the same SQLite write lock.
+  enrollProject(path: string): boolean {
+    return this.db.transaction(() => {
+      const target = this.directoryIdentity(path)
+      if (!target) return false
+      const prior = this.db.query("SELECT project_dir, directory_id FROM protected_project WHERE project_dir=? OR directory_id=?")
+        .get(target.dir, target.key) as { project_dir: string; directory_id: string } | null
+      if (prior) return prior.project_dir === target.dir && prior.directory_id === target.key
+      const claims = this.db.query("SELECT project_dir FROM change_queue_entry WHERE status='starting'").all() as { project_dir: string }[]
+      for (const claim of claims) {
+        const identity = this.directoryIdentity(claim.project_dir)
+        if (!identity || identity.key === target.key) return false
+      }
+      const rows = this.db.query("SELECT id, project_dir, status FROM feature").all() as Pick<FeatureRow, "id" | "project_dir" | "status">[]
+      for (const row of rows) {
+        const identity = this.directoryIdentity(row.project_dir)
+        const terminal = row.status === "done" || row.status === "abandoned"
+        if (!identity && !terminal) return false
+        if (row.project_dir !== target.dir && identity?.key !== target.key) continue
+        if ((!terminal && row.status !== "paused") || this.hasOpenExecution(row.id) || this.correctionIntent(row.id).length) return false
+      }
+      this.db.run("INSERT INTO protected_project VALUES (?, ?, ?)", [target.dir, target.key, this.clock.now()])
+      return true
+    }).immediate()
+  }
+
+  startProtection(path: string, registered: string = path): "ordinary" | "protected" | "unknown" {
+    if (!this.db.query("SELECT 1 FROM protected_project LIMIT 1").get()) return "ordinary"
+    const target = this.directoryIdentity(path)
+    if (!target || target.dir !== registered) return "unknown"
+    const rows = this.db.query("SELECT project_dir, directory_id FROM protected_project WHERE project_dir IN (?, ?) OR directory_id=?")
+      .all(path, registered, target.key) as { project_dir: string; directory_id: string }[]
+    if (!rows.length) return "ordinary"
+    return rows.length === 1 && rows[0]!.project_dir === registered && rows[0]!.directory_id === target.key ? "protected" : "unknown"
+  }
+
+  startOrdinary(input: CreateFeatureInput, registered: string) {
+    return this.db.transaction(() => {
+      const protection = this.startProtection(input.projectDir, registered)
+      if (protection !== "ordinary") return protection
+      return this.createFeature(input)
+    }).immediate()
+  }
+
   createFeature(input: CreateFeatureInput): FeatureState {
     const now = this.clock.now()
     const state = initialFeatureState({ ...input, id: randomUUID() })
@@ -1005,8 +1060,16 @@ export class Store implements RunnerSafetyStore {
    * every restart-recovery/duplicate-report guarantee depends on.
    */
   applyTransition(featureId: string, event: PipelineEvent, transition: Transition): void {
-    this.db.transaction(() => this.applyTransitionTx(featureId, event, transition))()
+    this.db.transaction(() => {
+      if (event.kind === "human.resumed" && this.legacyStartBlocked(featureId)) throw new Error("legacy_correction_required")
+      this.applyTransitionTx(featureId, event, transition)
+    }).immediate()
     this.emit({ kind: "transition", featureId })
+  }
+
+  legacyStartBlocked(featureId: string): boolean {
+    const state = this.getFeature(featureId)
+    return !!state && !state.clarified && this.startProtection(state.projectDir) !== "ordinary"
   }
 
   markEscalated(featureId: string, reason: string): boolean {
@@ -1903,7 +1966,7 @@ export class Store implements RunnerSafetyStore {
     const claim = this.db.transaction(() => {
       // A routine dispatch can race acceptance of a correction on another connection.
       if (revision === null) {
-        if (this.getFeature(input.featureId)?.clarified) return false
+        if (this.getFeature(input.featureId)?.clarified || this.legacyStartBlocked(input.featureId)) return false
       } else {
         const current = this.correctionIdentity(input.featureId)
         const job = current?.state.jobs[input.jobId]

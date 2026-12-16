@@ -1118,6 +1118,16 @@ export const migrations: readonly Migration[] = [
       )`)
     },
   },
+  {
+    id: "0030_protected_project",
+    up(db) {
+      db.run(`CREATE TABLE protected_project (
+        project_dir TEXT PRIMARY KEY NOT NULL,
+        directory_id TEXT NOT NULL UNIQUE,
+        enrolled_at INTEGER NOT NULL
+      )`)
+    },
+  },
 ]
 
 function validateMigrations(ordered: readonly Migration[]): void {

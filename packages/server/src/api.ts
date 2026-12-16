@@ -96,7 +96,7 @@ export interface EngineControl {
     input: { title: string; description?: string; workflow?: string; pr?: number; sessionId?: string; inputs?: unknown },
   ): Promise<
     | { readonly ok: true; readonly feature: FeatureState }
-    | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow"; readonly message: string }
+    | { readonly ok: false; readonly code: "project_not_configured" | "unknown_workflow" | "protected_queue_required" | "project_identity_unknown"; readonly message: string }
     | {
         readonly ok: false
         readonly code: "invalid_input"
@@ -205,6 +205,9 @@ export type ApiErrorCode =
   | "invalid_json"
   | "invalid_request"
   | "project_not_configured"
+  | "protected_queue_required"
+  | "project_identity_unknown"
+  | "legacy_correction_required"
   | "unknown_workflow"
   | "invalid_input"
   | "invalid_queue_entry"
@@ -235,6 +238,9 @@ const ERROR_STATUS: Record<ApiErrorCode, number> = {
   invalid_json: 400,
   invalid_request: 400,
   project_not_configured: 422,
+  protected_queue_required: 409,
+  project_identity_unknown: 409,
+  legacy_correction_required: 409,
   unknown_workflow: 422,
   invalid_input: 422,
   invalid_queue_entry: 422,
@@ -1205,6 +1211,8 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     // payloads and retry policies never leave the daemon through this
     // route. Input defaults ARE exposed: they are user-facing start
     // values, not execution secrets.
+    const protection = store.startProtection(dir, status.snapshot.projectDir)
+    if (protection === "unknown") return error(requestId, "project_identity_unknown", "Cannot establish the project identity.")
     const workflow = status.snapshot.workflow
     const jobs: Record<string, { needs: readonly string[]; steps: Array<{ id: string; kind: string; interactive?: boolean }> }> = {}
     for (const [jobId, job] of Object.entries(workflow.jobs)) {
@@ -1236,6 +1244,7 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
     return json(
       200,
       {
+        ...(protection === "protected" ? { protectedStart: true } : {}),
         name: workflow.name,
         stale: status.state === "stale",
         jobs,
@@ -1445,7 +1454,14 @@ export function createApi(config: ApiConfig, deps: ApiDeps): ConductorApi {
       case "resume":
         if (feature.clarified && feature.status !== "paused") return error(requestId, "conflict", "Only a paused corrected delivery can resume.")
         if (store.hasBlockingRunnerFence(featureId)) return error(requestId, "conflict", "Uncertain execution requires recover with acknowledgeUncertain and cleanup evidence; resume cannot clear a fence.")
-        await engine.resume(featureId)
+        try {
+          await engine.resume(featureId)
+        } catch (cause) {
+          if (cause instanceof Error && cause.message === "legacy_correction_required") {
+            return error(requestId, "legacy_correction_required", "This delivery needs an authorized correction before it can resume.")
+          }
+          throw cause
+        }
         return json(200, featurePayload(featureId), requestId)
       case "recover": {
         if (feature.status !== "escalated") {

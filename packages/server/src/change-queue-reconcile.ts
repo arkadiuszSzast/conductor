@@ -23,6 +23,8 @@ export function reconcileStartingEntries(
   const released: string[] = []
   for (const entry of store.listStartingEntries()) {
     if (entry.claimToken === null || entry.claimedAt === null) continue
+    // Only the protected admission path can revoke a protected claim.
+    if (store.startProtection(entry.projectDir) !== "ordinary") continue
     const featureId = findFeature(entry.projectDir, entry.change, entry.claimedAt)
     if (featureId !== null) {
       if (store.linkEntry(entry.id, entry.claimToken, featureId)) linked.push({ entryId: entry.id, featureId })

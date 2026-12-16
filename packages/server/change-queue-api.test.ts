@@ -126,6 +126,15 @@ async function makeHarness(auth: ApiConfig["auth"] = { mode: "none" }) {
 }
 
 type Harness = Awaited<ReturnType<typeof makeHarness>>
+it("advertises protected starts and directs callers to the queue", async () => {
+  const h = await makeHarness()
+  expect(h.daemon.store.enrollProject(h.project)).toBe(true)
+  const workflow = await h.request("GET", `/v1/projects/workflow?dir=${encodeURIComponent(h.project)}`)
+  expect(await workflow.json()).toMatchObject({ protectedStart: true })
+  const response = await h.request("POST", "/v1/features", { project: h.project, title: "A", inputs: { change_slug: "a" } })
+  expect(response.status).toBe(409)
+  expect(await response.json()).toMatchObject({ error: { code: "protected_queue_required" } })
+})
 const queueUrl = (h: Harness) => `/v1/projects/queue?dir=${encodeURIComponent(h.project)}`
 
 /** One merged-set read (as a scheduler pass would do) so the daemon knows the remote's archive list. */
