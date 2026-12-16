@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { realpathSync, statSync } from "node:fs"
+import type { SignedAdmission } from "./admission.ts"
 import type { AcceptedReview } from "./review.ts"
 import type { Decision as OwnerDecision } from "./correction-provider.ts"
 import { planCorrection, type WorkflowDef } from "@conductor/core"
@@ -990,8 +991,14 @@ export class Store implements RunnerSafetyStore {
   }
 
   createFeature(input: CreateFeatureInput): FeatureState {
+    const state = this.insertFeature(input, randomUUID())
+    this.emit({ kind: "feature", featureId: state.id })
+    return state
+  }
+
+  private insertFeature(input: CreateFeatureInput, id: string): FeatureState {
     const now = this.clock.now()
-    const state = initialFeatureState({ ...input, id: randomUUID() })
+    const state = initialFeatureState({ ...input, id })
     this.db.run(
       `INSERT INTO feature (id, slug, project_dir, title, workflow, description, status, pr, escalation, state, feedback, time_created, time_updated${input.workflowDigest == null ? "" : ", workflow_digest"})
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.workflowDigest == null ? "" : ", ?"})`,
@@ -1012,7 +1019,33 @@ export class Store implements RunnerSafetyStore {
         ...(input.workflowDigest == null ? [] : [input.workflowDigest]),
       ],
     )
-    this.emit({ kind: "feature", featureId: state.id })
+    return state
+  }
+
+  admission(id: string): { signed: SignedAdmission; dispatch: string } | null {
+    const row = this.db.query("SELECT signed_record, dispatch FROM delivery_admission WHERE feature_id=?").get(id) as
+      { signed_record: string; dispatch: string } | null
+    return row && { signed: JSON.parse(row.signed_record), dispatch: row.dispatch }
+  }
+
+  admit(signed: SignedAdmission, workflow: string, validate: () => boolean): FeatureState | null {
+    const { target, authorization, delivery, title, prompt } = signed.record
+    const id = delivery.request.feature
+    const state = this.db.transaction(() => {
+      const entry = this.getQueueEntry(target.queue)
+      if (!entry || entry.status !== "starting" || entry.claimToken !== target.generation || entry.featureId !== null ||
+          entry.change !== target.change || entry.projectDir !== target.project || this.getQueueSettings(target.project).paused ||
+          this.startProtection(target.project) !== "protected" || this.getFeature(id) ||
+          this.db.query("SELECT 1 FROM delivery_admission WHERE authorization=? OR generation=?").get(authorization, target.generation) ||
+          !validate()) return null
+      const created = this.insertFeature({ projectDir: target.project, title, description: prompt, slug: target.change,
+        workflow, workflowDigest: target.workflowDigest, input: target.inputs }, id)
+      this.db.run(`INSERT INTO delivery_admission (feature_id, entry_id, authorization, generation, signed_record, dispatch)
+        VALUES (?, ?, ?, ?, ?, 'pending')`, [id, entry.id, authorization, target.generation, JSON.stringify(signed)])
+      if (!this.linkEntry(entry.id, target.generation, id)) throw new Error("Lost admission claim")
+      return created
+    }).immediate()
+    if (state) this.emit({ kind: "feature", featureId: state.id })
     return state
   }
 

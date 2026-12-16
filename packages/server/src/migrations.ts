@@ -1128,6 +1128,19 @@ export const migrations: readonly Migration[] = [
       )`)
     },
   },
+  {
+    id: "0031_delivery_admission",
+    up(db) {
+      db.run(`CREATE TABLE delivery_admission (
+        feature_id TEXT PRIMARY KEY NOT NULL REFERENCES feature(id),
+        entry_id TEXT NOT NULL UNIQUE REFERENCES change_queue_entry(id),
+        authorization TEXT NOT NULL UNIQUE,
+        generation TEXT NOT NULL UNIQUE,
+        signed_record TEXT NOT NULL,
+        dispatch TEXT NOT NULL CHECK(dispatch IN ('pending','claimed','handled','uncertain'))
+      )`)
+    },
+  },
 ]
 
 function validateMigrations(ordered: readonly Migration[]): void {

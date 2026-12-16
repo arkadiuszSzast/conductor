@@ -2,7 +2,7 @@ import { createHash, createPublicKey, verify } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, sep } from "node:path"
 
-type Operation = "correct" | "cleanup" | "launch" | "policy"
+type Operation = "correct" | "cleanup" | "launch" | "policy" | "admit"
 export interface Signature {
   keyId: string
   signature: string
@@ -79,7 +79,7 @@ export class CorrectionTrust {
     for (const entry of config.keys) {
       const { id, principal, project, operation, spki } = entry
       if (![id, principal, project, spki].every(x => typeof x === "string" && x.trim().length > 0) ||
-          !["correct", "cleanup", "policy", "launch"].includes(operation) || ids.has(id)) return null
+          !["correct", "cleanup", "policy", "launch", "admit"].includes(operation) || ids.has(id)) return null
       const key = createPublicKey({ format: "der", type: "spki", key: Buffer.from(spki, "base64") })
       if (key.asymmetricKeyType !== "ed25519" || key.export({ type: "spki", format: "der" }).toString("base64") !== spki ||
           material.has(spki)) return null
@@ -105,7 +105,7 @@ export class CorrectionTrust {
     } catch { return null }
   }
 
-  verifyDocument(operation: "launch" | "policy", project: string, document: unknown, proof: Signature): boolean {
+  verifyDocument(operation: "launch" | "policy" | "admit", project: string, document: unknown, proof: Signature): boolean {
     try { return this.check({ operation, project }, document, proof) !== null } catch { return false }
   }
 }

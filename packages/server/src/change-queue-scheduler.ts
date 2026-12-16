@@ -17,13 +17,14 @@ import type { QueueDiagnostic, QueueEntry, QueueEntryState, FeatureStatus } from
 import { deriveChangeStart } from "../../../plugins/openspec/change-start.ts"
 import type { Clock, Logger } from "./ports.ts"
 import type { WorkflowResolver } from "./workflow-registry.ts"
-import type { StartFeatureInput, StartFeatureResult } from "./engine.ts"
+import type { Engine, StartFeatureInput, StartFeatureResult } from "./engine.ts"
 import type { QueueEntryRecord, Store } from "./store.ts"
 import { reconcileStartingEntries } from "./change-queue-reconcile.ts"
 import { diagnoseUnstartable, knownChanges, type ChangeQueueSourcePort } from "./change-queue-sources.ts"
 
 /** The one engine method the scheduler uses. `Engine` satisfies this structurally. */
 export interface QueueEngine {
+  admitQueued?: Engine["admitQueued"]
   startFeature(projectDir: string, input: StartFeatureInput): Promise<StartFeatureResult>
 }
 
@@ -241,8 +242,10 @@ export class ChangeQueueScheduler {
 
     const protection = store.startProtection(projectDir)
     if (protection !== "ordinary") {
-      const reason = protection === "unknown" ? "project_identity_unknown" : "authority_unavailable"
-      return { kind: "failed", failure: this.fail(projectDir, record, token, reason) }
+      const result = protection === "unknown" ? "project_identity_unknown" :
+        await engine.admitQueued?.(projectDir, record.id, record.change, token).catch(() => "authority_unavailable" as const) ?? "authority_unavailable"
+      if (typeof result === "string") return { kind: "failed", failure: this.fail(projectDir, record, token, result) }
+      return { kind: "started", record: { entryId: record.id, change: record.change, featureId: result.id } }
     }
     let result: StartFeatureResult
     try {

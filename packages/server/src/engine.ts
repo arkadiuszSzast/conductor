@@ -32,6 +32,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
+import { admitQueued, type AdmissionAuthority } from "./admission.ts"
 import { prepareReview, renderFixPack, validateReview, type AcceptedReview, type ReviewReport } from "./review.ts"
 import { REPORT_REJECTED_PREFIX } from "./run-reporting.ts"
 import { isAbsolute, join } from "node:path"
@@ -107,6 +108,7 @@ const ANSWER_DELIVERY_LEASE_MS = 60_000
 
 export interface EngineDeps {
   readonly corrections?: import("./correction.ts").CorrectionEnvironment
+  readonly admissionAuthority?: AdmissionAuthority
   readonly store: Store
   readonly workflows: WorkflowResolver
   /** The NATIVE SessionClient — used whenever a run's transport (new or
@@ -289,6 +291,12 @@ export class Engine {
   }
 
   // ------------------------------------------------------------- starting
+
+  async admitQueued(project: string, queue: string, change: string, generation: string) {
+    const { store, admissionAuthority, corrections } = this.deps
+    if (!admissionAuthority || !corrections) return "authority_unavailable" as const
+    return await admitQueued(store, corrections, admissionAuthority, project, queue, change, generation) ?? "admission_refused" as const
+  }
 
   async startFeature(projectDir: string, input: StartFeatureInput): Promise<StartFeatureResult> {
     const snapshot = this.deps.workflows(projectDir)

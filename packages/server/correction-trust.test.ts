@@ -7,6 +7,7 @@ import { FixtureTrust, fixtureExecutor } from "./test/correction/fixture-trust.t
 import { realProcessRunner } from "./src/process.ts"
 import { Database } from "bun:sqlite"
 import { publishCorrected } from "./src/correction-publication.ts"
+import { admitQueued, type AdmissionAuthority, type Admission } from "./src/admission.ts"
 import { correctionLock } from "./src/correction-lock.ts"
 import { gitInspection } from "./src/correction-inspection.ts"
 import { publishFromMirror } from "./src/correction-publisher.ts"
@@ -31,13 +32,13 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function key(id: string, operation: string) {
+function key(id: string, operation: string, project = "p") {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
   const spki = publicKey.export({ type: "spki", format: "der" }).toString("base64")
   return {
-    entry: { id, principal: "operator", project: "p", operation, spki },
+    entry: { id, principal: "operator", project, operation, spki },
     proof(data: unknown) {
-      const bytes = Buffer.from(canonical(["conductor/v1", operation, "p", id, data]))
+      const bytes = Buffer.from(canonical(["conductor/v1", operation, project, id, data]))
       return { keyId: id, signature: sign(null, bytes, privateKey).toString("base64") }
     },
   }
@@ -150,6 +151,63 @@ function fixture() {
   const save = (data: unknown, proof = signer.proof(data)) => writeFileSync(file, JSON.stringify({ policy: data, proof }))
   return { dir, trust, install, signer, snapshot, policy, file, providers, save, workflowDigest, step }
 }
+
+test("signed admission commits the exact queue link once and rolls back an interrupted link", async () => {
+  const { dir, trust, install, snapshot, policy, file, providers, save } = fixture()
+  const project = dir
+  const admin = key("policy", "policy", project)
+  const issuer = key("admit", "admit", project)
+  install(admin.entry, issuer.entry)
+  const scoped = { ...policy, project }
+  save(scoped, admin.proof(scoped))
+  const flow = { ...snapshot, projectDir: project }
+  const db = new Database(":memory:")
+  try {
+    runMigrations(db)
+    const store = new Store(db)
+    expect(store.enrollProject(project)).toBe(true)
+    const env: CorrectionEnvironment = { trust, providers, policyPath: file, now: () => 1,
+      workflow: () => ({ state: "valid", snapshot: flow }), exclusive: (_, work) => work(), inspect: async () => null,
+      publisher: { publish: async () => { throw new Error("unexpected publication") } } }
+    let mode = "withdrawn"
+    const authority: AdmissionAuthority = {
+      exclusive: (_, work) => work(), current: async () => mode !== "withdrawn",
+      async issue(target) {
+        const record: Admission = { target, authorization: "once", expiresAt: mode === "expired" ? 1 : 100,
+          base: "a".repeat(40), tree: "b".repeat(40), title: "Approved", prompt: "Approved prompt", reserved: [],
+          scope: { reference: "scope", revision: 1 }, delivery: { owner: "owner", value: null, request: {
+            version: 1, project, queue: target.queue, feature: target.change, reference: "delivery", revision: 2,
+            contract: "c".repeat(64), scenarios: [{ path: "spec.md", requirement: "display", scenario: "active" }] } } }
+        const proof = (mode === "wrong key" ? admin : issuer).proof(record)
+        if (mode === "tampered") record.prompt = "Changed"
+        return { record, proof }
+      },
+    }
+    const entry = store.addEntry(project, "first")
+    expect(store.claimEntry(entry.id, "one")).toBe(true)
+    const start = () => admitQueued(store, env, authority, project, entry.id, "first", "one")
+    for (mode of ["withdrawn", "expired", "wrong key", "tampered"]) expect(await start()).toBeNull()
+    mode = "approved"
+    store.setQueueSettings(project, { paused: true })
+    expect(await start()).toBeNull()
+    store.setQueueSettings(project, { paused: false })
+    db.run(`CREATE TRIGGER interrupt_link BEFORE UPDATE OF feature_id ON change_queue_entry BEGIN SELECT RAISE(ABORT, 'interrupted'); END`)
+    await expect(start()).rejects.toThrow("interrupted")
+    expect(store.listFeatures({})).toHaveLength(0)
+    expect(store.admission("first")).toBeNull()
+    db.run("DROP TRIGGER interrupt_link")
+    const results = await Promise.all([start(), start()])
+    expect(results.filter(Boolean)).toHaveLength(1)
+    expect(store.getQueueEntry(entry.id)?.featureId).toBe("first")
+    expect(store.admission("first")?.dispatch).toBe("pending")
+    expect(store.getFeature("first")?.description).toBe("Approved prompt")
+    expect(store.clarification("first")).toBeNull()
+    const next = store.addEntry(project, "second")
+    expect(store.claimEntry(next.id, "two")).toBe(true)
+    expect(await admitQueued(store, env, authority, project, next.id, "second", "two")).toBeNull()
+    expect(store.listFeatures({})).toHaveLength(1)
+  } finally { db.close() }
+})
 
 for (const transport of ["native", "acp"] as const) for (const interruption of ["pause", "revocation", "answer"]) {
 test(`${transport} checks the decision and excludes old advice during ${interruption}`, async () => {
