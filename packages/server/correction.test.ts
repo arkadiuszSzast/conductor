@@ -207,6 +207,18 @@ test("the receipt, retry cancellation, intent and transition commit together exa
     expect(store.claimRun(push, current)).toBeTruthy()
     expect(reopened.claimRun(target, current)).toBeNull()
     expect(reopened.listActiveRuns(id).map(run => run.stepId)).toEqual(["push"])
+    const guard = reopened.correctionIdentity(id)!
+    const audit = { featureId: id, jobId: "ship", stepId: "push", stepType: "action" as const, attempt: 2 }
+    reopened.finishRun(reopened.getActiveRun(id)!.id, "succeeded", {})
+    db.run("UPDATE feature SET state=state WHERE id=?", [id])
+    expect(reopened.correctionIdentity(id)!.revision).toBeGreaterThan(guard.revision)
+    expect(reopened.claimRun(audit, guard.revision)).toBeNull()
+    expect(reopened.claimRun(audit, guard.revision, guard.epoch + 1)).toBeNull()
+    db.run("UPDATE feature SET escalation='x' WHERE id=?", [id])
+    db.run("UPDATE feature SET escalation=NULL WHERE id=?", [id])
+    expect(reopened.correctionIdentity(id)!.epoch).toBe(guard.epoch + 2)
+    expect(reopened.claimRun(audit, guard.revision, guard.epoch)).toBeNull()
+    expect(reopened.claimRun(audit, guard.revision, guard.epoch + 2)).toBeTruthy()
     expect(db.query("SELECT dispatch_intent FROM feature_clarification").get()).toEqual({
       dispatch_intent: JSON.stringify([{ kind: "execute_step", jobId: "work", stepId: "edit" }]),
     })

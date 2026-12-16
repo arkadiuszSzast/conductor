@@ -66,6 +66,7 @@ type CorrectionResult = { status: "accepted" | "duplicate"; receipt: VerifiedCor
 
 interface FeatureRow {
   revision: number
+  guard_epoch: number
   workflow_digest: string | null
   id: string
   title: string
@@ -1406,7 +1407,7 @@ export class Store implements RunnerSafetyStore {
 
   correctionIdentity(feature: string) {
     const row = this.db.query("SELECT * FROM feature WHERE id = ?").get(feature) as FeatureRow | null
-    return row && { feature, project: row.project_dir, createdAt: row.time_created, revision: row.revision,
+    return row && { feature, project: row.project_dir, createdAt: row.time_created, revision: row.revision, epoch: row.guard_epoch,
       recordedDigest: row.workflow_digest, state: toFeatureState(row) }
   }
 
@@ -2089,7 +2090,7 @@ export class Store implements RunnerSafetyStore {
     sessionId?: string
     metadata?: RunActionMetadata
     binding?: Omit<Parameters<Store["bindRunnerTransport"]>[0], "runId">
-  }, revision: number | null): string | null {
+  }, revision: number | null, epoch?: number): string | null {
     const id = randomUUID()
     const claim = this.db.transaction(() => {
       // A routine dispatch can race acceptance of a correction on another connection.
@@ -2099,7 +2100,10 @@ export class Store implements RunnerSafetyStore {
       } else {
         const current = this.correctionIdentity(input.featureId)
         const job = current?.state.jobs[input.jobId]
-        if (!current || !(current.state.clarified || current.state.admitted) || current.revision !== revision || !["running", "waiting_human"].includes(current.state.status) ||
+        // With an epoch the caller checked status and clarification only; parallel steps may advance the revision.
+        if (!current || !(current.state.clarified || current.state.admitted) ||
+            (epoch === undefined ? current.revision !== revision : current.epoch !== epoch || current.revision < revision) ||
+            !["running", "waiting_human"].includes(current.state.status) ||
             job?.status !== "running" || job.currentStep !== input.stepId || job.steps[input.stepId]?.status !== "running" ||
             this.getActiveRunForStep(input.featureId, input.jobId, input.stepId) ||
             this.hasUnresolvedRunnerFence(input.featureId, input.jobId, input.stepId)) return false

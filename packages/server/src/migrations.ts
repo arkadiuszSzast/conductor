@@ -1143,6 +1143,24 @@ export const migrations: readonly Migration[] = [
       )`)
     },
   },
+  {
+    // Parallel steps bump the row revision. A handoff guard depends only on status, escalation and the clarification.
+    id: "0032_feature_guard_epoch",
+    up(db) {
+      addColumn(db, "feature", "guard_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(guard_epoch >= 0)")
+      // One trigger moves both counters, so a status change costs one revision like any other update.
+      db.run("DROP TRIGGER feature_revision")
+      db.run(`CREATE TRIGGER feature_revision AFTER UPDATE ON feature
+        WHEN NEW.revision = OLD.revision BEGIN
+          UPDATE feature SET revision = OLD.revision + 1,
+            guard_epoch = NEW.guard_epoch + (NEW.status IS NOT OLD.status OR NEW.escalation IS NOT OLD.escalation)
+          WHERE id = NEW.id;
+        END`)
+      db.run(`CREATE TRIGGER clarification_guard_epoch AFTER INSERT ON feature_clarification BEGIN
+          UPDATE feature SET guard_epoch = guard_epoch + 1 WHERE id = NEW.feature_id;
+        END`)
+    },
+  },
 ]
 
 function validateMigrations(ordered: readonly Migration[]): void {
