@@ -2051,6 +2051,13 @@ export class Store implements RunnerSafetyStore {
     ).changes > 0
   }
 
+  // Native sessions have no receiver-side operation key. Commit before the call to prevent lease replay.
+  submitProtectedAnswer(id: string, version: number, now: number): boolean {
+    return this.db.run(`UPDATE answer_delivery SET status='submitted', claimed_at=NULL, lease_expires_at=NULL,
+      version=version+1, time_updated=? WHERE id=? AND version=? AND status='claimed' AND lease_expires_at>?`,
+      [now, id, version, now]).changes > 0
+  }
+
   /**
    * ACP D5/D6: the delivery's outcome cannot be established (lost turn
    * response, restart). Terminal for automatic handling — retains

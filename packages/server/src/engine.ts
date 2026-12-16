@@ -1954,7 +1954,11 @@ export class Engine {
           return { kind: "not_claimed" }
         }
       }
-      const promptResult = await this.handoff(run.featureId, run.id, () => sessionClient.prompt({
+      const promptResult = await this.handoff(run.featureId, run.id, () => {
+        if (answerState?.admitted && !keyed && !store.submitProtectedAnswer(claimed.id, claimed.version, clock.now())) {
+          return Promise.resolve(null)
+        }
+        return sessionClient.prompt({
         sessionID: sessionId!,
         text:
           `[conductor] The human answered your question:\n\n${claimed.notes}\n\n` +
@@ -1968,9 +1972,10 @@ export class Engine {
         ...(keyed
           ? { operationId: deriveOperationLogicalKey("answer", { runId: run.id, deliveryToken: claimed.deliveryToken }), purpose: "answer" as const }
           : {}),
-      }))
+        })
+      })
       if (promptResult === null) {
-        store.releaseAnswerDelivery(claimed.id)
+        if (store.getAnswerDelivery(claimed.id)?.version === claimed.version) store.releaseAnswerDelivery(claimed.id)
         return { kind: "not_claimed" }
       }
       if (isAcp && promptResult) {
@@ -1983,8 +1988,10 @@ export class Engine {
         return { kind: "transient", message: "answer submitted to ACP; awaiting turn completion" }
       }
     } catch (err) {
-      if (keyed && (!(err instanceof RunnerOperationError) || err.delivery === "unknown")) {
-        // D6: uncertain ACP delivery fences the run — retains accepted
+      const admitted = store.getFeature(run.featureId)?.admitted
+      if ((keyed || admitted) && (!(err instanceof RunnerOperationError) || err.delivery === "unknown" || !keyed)) {
+        if (admitted) store.markEscalated(run.featureId, "dispatch_uncertain")
+        // D6: uncertain delivery fences the run — retains accepted
         // notes/question for audit, never replays, never fails the step.
         const result = store.fenceRunnerExecution(
           { runId: run.id, jobId: run.jobId, stepId: run.stepId, reasonCode: "lost_answer_response", diagnostic: err instanceof RunnerOperationError ? boundDiagnostic(err.diagnostic) : "ACP answer outcome unknown" },
@@ -3192,7 +3199,8 @@ export class Engine {
         })
       })
     } catch (err) {
-      if (keyed && (!(err instanceof RunnerOperationError) || err.delivery === "unknown")) {
+      if ((keyed || feature.admitted) && (!(err instanceof RunnerOperationError) || err.delivery === "unknown")) {
+        if (feature.admitted) this.deps.store.markEscalated(feature.id, "dispatch_uncertain")
         // D6: an uncertain nudge delivery is exactly the same durable
         // uncertainty as a lost prompt — fence, never treat the failed
         // nudge as proof of anything, never keep silently retrying.

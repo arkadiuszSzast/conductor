@@ -344,7 +344,7 @@ test("signed admission commits the exact queue link once and rolls back an inter
   } finally { peer.close(); db.close() }
 })
 
-for (const interruption of ["withdrawn", "unavailable", "lost response", "resume outage"] as const) {
+for (const interruption of ["withdrawn", "unavailable", "lost response", "resume outage", "lost answer"] as const) {
   test(`admitted session: ${interruption} prevents replay`, async () => {
     const { dir: project, trust, install, snapshot, policy, file, providers, save, step } = fixture()
     const admin = key("policy", "policy", project)
@@ -353,7 +353,7 @@ for (const interruption of ["withdrawn", "unavailable", "lost response", "resume
     const scoped = { ...policy, project }
     save(scoped, admin.proof(scoped))
     const flow = { ...snapshot, projectDir: project, workflow: workflow({ work: job([
-      agentStep("edit", "builder", "Update the view."), step,
+      agentStep("edit", "builder", "Update the view.", { interactive: true }), step,
     ]) }, { builder: { agent: "build" } }) }
     const db = new Database(":memory:")
     try {
@@ -389,7 +389,11 @@ for (const interruption of ["withdrawn", "unavailable", "lost response", "resume
       const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now },
         log: { log: () => {} }, process: realProcessRunner, actions: { execute: async () => { throw new Error("Unexpected action") } },
         sessions: { createSession: async () => { sessions++; return { id: "new" } },
-          prompt: async input => { prompts.push(input.text); throw new Error("lost response") },
+          prompt: async input => {
+            prompts.push(input.text)
+            if (interruption === "lost answer" && prompts.length === 1) return
+            throw new Error("lost response")
+          },
           status: async () => "idle", abort: async () => {}, note: async () => {}, sessionExists: async () => true } })
       if (interruption === "resume outage") {
         await engine.pause("f")
@@ -402,6 +406,16 @@ for (const interruption of ["withdrawn", "unavailable", "lost response", "resume
         return
       }
       await engine.reconcile()
+      if (interruption === "lost answer") {
+        const runId = store.getActiveRun("f")!.id
+        await engine.report({ runId, ask: "Which label?" })
+        await engine.answer(runId, "Keep the approved row")
+        await engine.reconcile()
+        expect(prompts).toHaveLength(2)
+        expect(store.listAnswerDeliveries("f")[0]?.status).toBe("unknown")
+        expect(store.getEscalation("f")).toBe("dispatch_uncertain")
+        return
+      }
       await engine.reconcile()
       expect(sessions).toBe(1)
       expect(prompts).toHaveLength(interruption === "lost response" ? 1 : 0)
