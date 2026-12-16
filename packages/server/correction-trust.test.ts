@@ -874,7 +874,7 @@ async function localPublication(dir: string) {
   return { git, worktree, head, offline, target, destination, pushes: () => pushes }
 }
 
-for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) test(`admitted delivery before offline push: ${mode}`, async () => {
+for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn", "lost-checkout", "lost-command", "command-timeout"]) test(`admitted delivery before offline push: ${mode}`, async () => {
   const loseReply = mode === "lost"
   const { dir, trust, install, snapshot, policy, file, providers, save, step } = fixture()
   const local = await localPublication(dir)
@@ -937,9 +937,15 @@ for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) tes
       } } }
     expect(await admitQueued(store, env, authority, dir, queue, "local", "one")).not.toBeNull()
     const commands: string[] = []
-    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: Date.now }, log: { log: () => {} },
+    let elapsed = 0
+    const engine = new Engine({ store, corrections: env, workflows: () => flow, clock: { now: () => Date.now() + elapsed }, log: { log: () => {} },
       process: { ...realProcessRunner, shell: async command => {
         commands.push(command)
+        if (mode === "lost-command") throw new Error("Command result lost")
+        if (mode === "command-timeout") {
+          elapsed = 86400000
+          await engine.reconcile()
+        }
         if (command === "edit" && commands.length > 1) {
           expect(local.pushes()).toBe(0)
           await git("-C", worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "repair")
@@ -950,6 +956,7 @@ for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) tes
         if (binding.manifest.name !== "git/worktree") throw new Error("Unexpected ordinary action")
         const result = await gitWorktree(ctx, { process: offline, log: { log: () => {} }, now: Date.now, sleep: async () => {}, runLog: () => {} })
         if (result.status !== "succeeded") throw new Error("Checkout failed")
+        if (mode === "lost-checkout") throw new Error("Checkout result lost")
         return { ok: true, outputs: result.outputs ?? {} }
       } },
       sessions: { createSession: async () => { throw new Error("Unexpected agent") }, prompt: async () => {},
@@ -965,6 +972,16 @@ for (const mode of ["repair", "lost", "wrong-base", "missing", "withdrawn"]) tes
     await engine.settleActions()
     unsubscribe()
     await pause
+    if (mode === "lost-command" || mode === "lost-checkout" || mode === "command-timeout") {
+      await engine.reconcile()
+      await engine.settleActions()
+      expect(store.getEscalation("f")).toBe("dispatch_uncertain")
+      expect(store.listRuns("f").filter(run => run.status === "uncertain")).toHaveLength(1)
+      expect(store.getActiveRun("f")).toBeNull()
+      expect(commands).toEqual(mode === "lost-checkout" ? [] : ["edit"])
+      expect(local.pushes()).toBe(0)
+      return
+    }
     if (mode === "wrong-base") {
       expect(store.getEscalation("f")).toBe("contract_changed")
       expect(store.getFeature("f")?.worktree).toBeNull()

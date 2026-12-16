@@ -1222,7 +1222,11 @@ export class Engine {
           signal: controller.signal,
           env: { CONDUCTOR_OUTPUT: outputPath },
           ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
-        }))
+        })).catch(err => {
+          if (!state.admitted) throw err
+          if (store.getRunById(runId)?.status === "running") store.markEscalated(featureId, "dispatch_uncertain")
+          return null
+        })
         if (!result) return
         // The interleaved capture becomes the run's narrative log — the
         // failure `reason` below keeps carrying the output tail exactly as
@@ -1450,6 +1454,10 @@ export class Engine {
       } catch (err) {
         if (publication) {
           if (revision !== undefined) store.stopPublication(featureId, runId, revision)
+          return
+        }
+        if (store.getFeature(featureId)?.admitted) {
+          if (store.getRunById(runId)?.status === "running") store.markEscalated(featureId, "dispatch_uncertain")
           return
         }
         const reason = boundDiagnostic(`action host error: ${errorMessage(err)}`)
@@ -3259,6 +3267,11 @@ export class Engine {
       if (feature.admitted && this.deps.store.getOpenAnswerDelivery(active.id)?.status === "submitted") {
         this.deps.store.markEscalated(feature.id, "dispatch_uncertain")
         await this.fenceOrFail(feature.id, active.id, active.jobId, active.stepId, "lost_answer_response", "Answer confirmation timed out")
+        return
+      }
+      if (feature.admitted && this.deps.store.getRunById(active.id)?.stepType === "command") {
+        this.commandRuns.get(active.id)?.controller.abort()
+        this.deps.store.markEscalated(feature.id, "dispatch_uncertain")
         return
       }
       if (isAcp) {
